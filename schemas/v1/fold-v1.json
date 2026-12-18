@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aitopsy:schema:v1:fold-v1",
+  "title": "Project Fold output (fold.v1)",
+  "description": "Append-only, sequential per-project operations emitted by the R1 Project Fold.",
+  "type": "object",
+  "required": ["schema", "project_key", "from_seq", "ops"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "fold.v1" },
+    "project_key": { "type": "string", "minLength": 1 },
+    "from_seq": { "type": "integer", "minimum": 0 },
+    "ops": { "type": "array", "items": { "$ref": "#/$defs/op" } }
+  },
+  "$defs": {
+    "spanRef": {
+      "type": "string",
+      "pattern": "^[^#@\\n]+:[0-9]+-[0-9]+#[0-9]+-[0-9]+@[0-9a-f]{8}$"
+    },
+    "op": {
+      "type": "object",
+      "required": ["seq", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "seq": { "type": "integer", "minimum": 0 },
+        "kind": {
+          "enum": ["ADD_DECISION", "SUPERSEDE", "OPEN_MYSTERY", "RESOLVE_MYSTERY", "NOOP"]
+        },
+        "target_id": { "type": ["string", "null"] },
+        "new_id": { "type": ["string", "null"] },
+        "text": { "type": ["string", "null"] },
+        "candidate_ids": { "type": "array", "items": { "type": "string" } },
+        "span_refs": { "type": "array", "items": { "$ref": "#/$defs/spanRef" } }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "ADD_DECISION" } } },
+          "then": { "required": ["new_id", "text", "span_refs"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "SUPERSEDE" } } },
+          "then": { "required": ["target_id", "new_id", "text", "span_refs"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "OPEN_MYSTERY" } } },
+          "then": { "required": ["new_id", "text"] }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "RESOLVE_MYSTERY" } } },
+          "then": { "required": ["target_id", "span_refs"] }
+        }
+      ]
+    }
+  }
+}

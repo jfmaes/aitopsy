@@ -1,0 +1,102 @@
+[project]
+name = "aitopsy"
+version = "0.2.0"
+description = "Agent-bootstrapped forensic engine that turns multi-surface AI chat history into accounted knowledge, skills, workflows, and QoL upgrades."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+# The base package is standard-library only. Third-party SDKs live in extras below
+# and must be lazy-imported inside their adapter modules.
+dependencies = []
+keywords = ["ai", "chat-history", "rag", "skills", "forensics", "cli"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.optional-dependencies]
+protobuf = ["protobuf>=4.25"]
+local-embed = ["sentence-transformers>=3.0"]
+qdrant = ["qdrant-client>=1.9"]
+pgvector = ["psycopg[binary]>=3.1", "pgvector>=0.3"]
+lancedb = ["lancedb>=0.10"]
+llamaindex = ["llama-index-core>=0.11"]
+eval = ["inspect-ai>=0.3"]
+
+[project.scripts]
+aitopsy = "aitopsy.cli:main"
+
+# Plugin seams (ABI v1). Third-party distributions register implementations under
+# these groups; the kernel lists metadata without importing unconfigured plugins.
+[project.entry-points."aitopsy.sources.v1"]
+[project.entry-points."aitopsy.inference.v1"]
+[project.entry-points."aitopsy.embedders.v1"]
+[project.entry-points."aitopsy.rerankers.v1"]
+[project.entry-points."aitopsy.sinks.v1"]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.9"]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+# Explicit edition boundary for both archive formats, including dirty checkouts.
+exclude = [
+    "/src/aitopsy/_deployment",
+    "/tests/deployment",
+    "/private",
+    "/docs/superpowers",
+    "/.workflow",
+    "/.serena",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aitopsy"]
+artifacts = ["src/aitopsy/board/sql/*.sql"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"schemas" = "aitopsy/schemas"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/aitopsy",
+    "src/aitopsy/board/sql/*.sql",
+    "schemas",
+    "tests",
+    "docs",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "examples",
+    "scripts",
+    "skills",
+    "README.md",
+    "LICENSE",
+    "AGENTS.md",
+    "CLAUDE.md",
+]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src", "tests/unit"]
+addopts = "-ra --strict-markers --strict-config"
+xfail_strict = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]

@@ -1,0 +1,69 @@
+# aitopsy federate-specs manifest (user-local; copy next to config.toml as federation.toml).
+#
+# Only committed HEAD blobs of the named git checkouts are read (drafts never leak unless
+# a source opts in with allow_worktree = true on exact paths), the configured
+# restricted-workspace policy is enforced before any file is opened, and every document is
+# airlocked for its lane before it reaches a [[sink.routes]] route that supports
+# canonical documents, such as a local Markdown vault or SQLite database.
+
+[federation]
+projects_root = "~/projects"
+registry = "~/projects/.registry/REGISTRY.md"   # STATUS source for `discover`
+restricted_terms = []                            # additive: "clientco", "acme*", "_vault"
+
+# A product site: brand kit (tokens table + verbatim CSS, strict SVG summaries).
+[[federation.sources]]
+id = "site-brand"
+repo = "my-site"
+paths = ["brand-kit/README.md", "brand-kit/fonts/FONTS.md", "brand-kit/colors/tokens.css"]
+exclude = ["brand-kit/prompts/**", "docs/drafts/**"]
+bucket = "general_dev"
+aliases = ["my site brand kit", "my site colors", "my site typography"]  # <= 8 per doc
+
+[[federation.sources]]
+repo = "my-site"
+paths = ["brand-kit/logo/mark.svg"]
+bucket = "general_dev"
+aliases = ["my site logo mark"]
+
+# Freshly authored docs that are not committed yet: exact paths only (no * ? [ wildcards).
+# An untracked or modified file is read from the working tree (origin = "file"); a symlink,
+# a path escaping the checkout or a file over 1 MiB is skipped. The gate still runs first.
+[[federation.sources]]
+repo = "my-site"
+paths = ["README.md", "docs/BRIEF.md", "AGENTS.md"]
+bucket = "general_dev"
+# allow_worktree = true
+
+# A confidential document: pinned to the private lane -> use an opted-in local SQLite route.
+[[federation.sources]]
+repo = "my-site"
+paths = ["docs/engagement-terms.md"]
+bucket = "personal"
+lane = "private"
+
+# An explicit working-tree file outside any checkout.
+[[federation.sources]]
+file = "~/projects/CLAUDE.md"
+bucket = "general_dev"
+
+# A hand-maintained registry, split into one card per project + a portfolio card.
+[[federation.sources]]
+file = "~/projects/.registry/REGISTRY.md"
+parser = "registry"
+bucket = "general_dev"
+bucket_by_group = { "TOOLS" = "infra_ops", "COURSES" = "general_dev" }
+card_aliases = { "my-site" = ["my site status"] }
+
+# Every committed docs/BRIEF.md of an active project.
+[[federation.sources]]
+discover = ["*/docs/BRIEF.md", "*/*/docs/BRIEF.md"]
+bucket = "general_dev"
+skip_registry_status = ["archived", "freezer", "decommissioned"]
+
+# Blog posts, with legacy project keys mapped onto one canonical project.
+[[federation.sources]]
+repo = "blog"
+paths = ["README.md", "src/pages/blog/*.md"]
+bucket = "general_dev"
+metadata = { legacy_project_keys = ["blog-1234abcd"] }

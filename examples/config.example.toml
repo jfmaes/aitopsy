@@ -1,0 +1,156 @@
+# aitopsy example configuration
+#
+# Copy to the path shown by `aitopsy doctor --json` (config_file), then edit.
+# Every key is optional: a missing file means safe defaults (no inference backend,
+# no cloud egress, Markdown vault sink). Unknown keys are rejected (exit 2) so a
+# typo can never silently weaken privacy or budget policy.
+#
+# Secrets never belong in this file: API keys and tokens are read from the
+# environment variables named below.
+
+[inference]
+# none | openai_compat | cloud | work_pull | cli_driver
+#   openai_compat  local vLLM / SGLang / llama.cpp / Ollama / LM Studio server
+#   cloud          worker = "anthropic" | "gemini" | "openai" (key from the environment:
+#                  ANTHROPIC_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY)
+#   work_pull      zero-API: your coding agent answers packs via `aitopsy work claim/submit`
+#                  (worker = "manual" writes packs for a human to answer instead)
+#   cli_driver     allowlisted headless CLI: worker = "claude" | "codex" | "gemini" | "llm" | "ollama"
+mode = "none"
+# endpoint = "http://127.0.0.1:8000/v1"
+# model = "example-model"
+# worker = "anthropic"
+timeout_s = 120.0
+budget_usd = 0.0            # 0 = no paid calls allowed
+max_tokens_per_run = 0      # 0 = unlimited (bounded by budget_usd)
+standard_slots = 2
+long_context_slots = 0
+# Egress boundary for pull-queue (work_pull) workers: cloud | local_only | private.
+# A "cloud" worker (e.g. a hosted coding-agent subscription) never receives
+# local_only/private work units; set "local_only" only for an on-machine worker.
+worker_lane = "cloud"
+
+[privacy]
+# Lanes: cloud < local_only < private. Data only ever flows to an equal or stricter lane.
+default_lane = "local_only"
+personal_lane = "private"
+allow_cloud_egress = false   # set true (and default_lane = "cloud") to use cloud backends/sinks
+parameterize_secrets = true
+parameterize_hosts = true
+# A non-loopback endpoint you trust as private (e.g. your own GPU box). A URL entry is
+# matched by parsed origin (scheme, host, port) + path prefix; a bare host exactly:
+# private_backend = "https://gpu.example.com/v1"
+# When non-empty, cloud egress is limited to these entries. A bare host matches that
+# host and its subdomains; a URL entry ("https://api.example.com/v1") must match the
+# exact origin (scheme, host, port) and path prefix. Redirects are always refused.
+cloud_allowlist = ["api.example.com"]
+# Sensitivity buckets assigned per candidate/artifact. Each bucket's floor raises its
+# data to at least that lane (e.g. "personal" never leaves the private lane). An
+# unknown bucket is floored at private.
+buckets = ["general_dev", "offsec_tradecraft", "work_confidential", "personal", "infra_ops"]
+# Extra restricted workspaces (clients, confidential repos): never read, mapped, scored or
+# federated. Matched as tokens of paths/worktrees/git remotes/project keys; "stem*" is a
+# token prefix. Additive only -- the built-in floor always applies.
+restricted_terms = []
+
+[privacy.bucket_floors]
+general_dev = "cloud"
+offsec_tradecraft = "local_only"
+infra_ops = "local_only"
+work_confidential = "private"
+personal = "private"
+
+[sources]
+roots = []                   # extra directories to scan in addition to built-in locations
+exclude = []                 # also used by `aitopsy transcripts` to classify isolated workspaces
+include_web_exports = true
+# inbox_dir = "~/aitopsy-inbox"   # drop official web-export ZIPs here
+segment_turns = 50
+# Note: `aitopsy transcripts-mcp` HTTP auth reads a separate JSON file
+# (`~/.config/aitopsy/cf-access.json`: team_domain, audience, email, hostname).
+
+[sink]
+# markdown_vault | jsonl_bundle | sqlite | ragflow | llamaindex | qdrant | pgvector |
+# lancedb | external_exec | external_http | plugin
+kind = "markdown_vault"
+destination = "~/aitopsy-vault"
+# plugin = "my-sink"         # with kind = "plugin": an `aitopsy.sinks.v1` entry point name
+
+[sink.options]
+# Embedder used by vector sinks: "fts5_bm25" (zero-dep) | "openai_http" | "local" | "plugin:<name>"
+embedder = "fts5_bm25"
+# embedding_endpoint = "http://127.0.0.1:8080/v1"
+# embedding_model = "example-embedding-model"
+# embedding_dimensions = 1024
+#
+# ragflow:        destination = "https://rag.example.com", dataset_id = "...", api_key_env = "RAGFLOW_API_KEY"
+# external_http:  destination = "https://api.example.com/v1/kb", token_env = "MY_KB_TOKEN"
+# external_exec:  command = ["python3", "examples/external_exec_sink.py"], args = ["--store", "./kb.json"]
+# qdrant:         destination = "http://127.0.0.1:6333", collection = "aitopsy"
+# llamaindex:     bridge_url = "http://127.0.0.1:9000" (or destination = a persist directory)
+#
+# Sink lanes derive from the destination (loopback/unix socket/local path = on-machine,
+# anything else = cloud). `lanes = [...]` may only narrow them; on-machine stores need
+# `accept_private = true` before they receive private data.
+
+# -- Multi-route dispatch (optional) -------------------------------------------------
+# With one or more [[sink.routes]], each route gets its own sink *and* its own embedder
+# (built from that route's options); [sink] above is then only the legacy fallback
+# shape. A route never inherits [inference].endpoint for embeddings. Before every
+# lookup/upsert/verify/retract the route re-checks lane, bucket floor, and project
+# compartment (`options.projects` restricts which projects a route may hold).
+#
+# [[sink.routes]]
+# route_id = "private-kb"            # private/local data stays on this machine
+# kind = "sqlite"
+# destination = "~/aitopsy-kb.sqlite"
+# lanes = ["local_only", "private"]
+# buckets = ["work_confidential", "personal", "infra_ops", "offsec_tradecraft"]
+# [sink.routes.options]
+# embedder = "fts5_bm25"             # in-process, never leaves the machine
+#
+# [[sink.routes]]
+# route_id = "cloud-kb"              # only parameterized, cloud-eligible knowledge
+# kind = "qdrant"
+# destination = "https://vectors.example.com"
+# lanes = ["cloud"]
+# buckets = ["general_dev"]
+# [sink.routes.options]
+# embedder = "openai_http"
+# embedding_endpoint = "https://api.example.com/v1"
+# embedding_model = "example-embedding-model"
+# api_key_env = "QDRANT_API_KEY"
+
+[utilization]
+min_episodes = 5
+min_sessions = 3
+min_days = 2
+effective_threshold = 0.80
+harmful_threshold = 0.80
+decay_half_life_days = 90
+context_token_budget = 2000
+holdout_fraction = 0.0       # opt-in causal holdout, within [0.0, 0.5]
+
+[onboarding]
+initial_state = "S0_BOOTSTRAP"
+pilot_fraction = 0.03
+audit_rate = 0.05
+
+[transcripts]
+# Policy for `aitopsy transcripts` (stateless Markdown + telemetry.sqlite mirror).
+# CLI flags (--isolated, --unknown-workspace, --tool-paths, --detail) override these per run.
+#
+#   isolated           excluded/restricted workspaces & project keys: "skip" | "hidden" | "open"
+#                      ("skip" never opens excluded stores/folders and writes nothing for them)
+#   unknown_workspace  chats with no workspace on record (e.g. web exports); defaults to isolated
+#   tool_paths         ordinary-workspace chats whose tool calls touched an excluded/restricted
+#                      path; defaults to isolated
+#   detail             "prose" (visible turns + structured facets) | "full" (+ sanitized reasoning & tool I/O)
+#   local_models       wildcards for models you run yourself (kept in hidden/; merged with hide.txt `model:` lines)
+#   hide               conversation/project/workspace globs kept in hidden/ (merged with hide.txt)
+isolated = "skip"
+# unknown_workspace = "hidden"
+# tool_paths = "hidden"
+detail = "prose"
+local_models = []
+hide = []

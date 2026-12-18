@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aitopsy:schema:v1:sink-receipt",
+  "title": "Sink delivery receipt",
+  "description": "Receipt returned by a KnowledgeSink (or an ExternalExecSink/ExternalHttpSink over JSONL) for one idempotent delivery key.",
+  "type": "object",
+  "required": ["schema", "sink_id", "delivery_key", "status"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "sink-receipt.v1" },
+    "sink_id": { "type": "string", "minLength": 1 },
+    "delivery_key": {
+      "description": "SHA-256 hex idempotency key of (sink_id, artifact_id, op, payload_hash).",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "status": { "enum": ["COMMITTED", "ACCEPTED_ASYNC", "RETRACTED", "REJECTED"] },
+    "remote_id": { "type": ["string", "null"] },
+    "content_hash": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+    "detail": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "enum": ["COMMITTED", "ACCEPTED_ASYNC"] } } },
+      "then": { "required": ["remote_id"] }
+    }
+  ]
+}

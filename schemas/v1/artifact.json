@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aitopsy:schema:v1:artifact",
+  "title": "Compiled artifact",
+  "description": "A knowledge doc, skill, workflow, hook, or rule compiled by raw SpanRef pullback.",
+  "type": "object",
+  "required": [
+    "schema", "artifact_id", "kind", "title", "body_hash", "privacy_lane", "status", "version",
+    "evidence", "synthesized_code_share"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "artifact.v1" },
+    "artifact_id": { "type": "string", "minLength": 1 },
+    "kind": {
+      "enum": [
+        "knowledge_doc", "skill", "workflow", "hook", "rule", "prompt_template", "memory_map",
+        "config_patch"
+      ]
+    },
+    "title": { "type": "string", "minLength": 1 },
+    "body_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "privacy_lane": { "enum": ["cloud", "local_only", "private"] },
+    "status": { "enum": ["DRAFT", "VERIFIED", "PUBLISHED", "RETRACTED", "ARCHIVED"] },
+    "version": { "type": "integer", "minimum": 1 },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/evidence" }
+    },
+    "synthesized_code_share": {
+      "description": "Fraction of code lines not traceable to pulled-back spans (cap 0.20).",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 0.2
+    },
+    "meta": { "type": "object" },
+    "bucket": { "type": ["string", "null"] },
+    "project_key": { "type": ["string", "null"] }
+  },
+  "$defs": {
+    "evidence": {
+      "type": "object",
+      "required": ["span_ref", "role"],
+      "additionalProperties": false,
+      "properties": {
+        "span_ref": {
+          "type": "string",
+          "pattern": "^[^#@\\n]+:[0-9]+-[0-9]+#[0-9]+-[0-9]+@[0-9a-f]{8}$"
+        },
+        "role": { "enum": ["support", "pullback", "counterexample", "supersedes"] },
+        "verified": { "type": "boolean" }
+      }
+    }
+  }
+}

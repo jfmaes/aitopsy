@@ -1,0 +1,246 @@
+"""Real command handlers for the ``aitopsy`` CLI spine.
+
+:func:`register_commands` is discovered by :func:`aitopsy.cli._register_external`.
+It registers every command in :data:`aitopsy.cli.PLANNED_COMMANDS` with the frozen
+argument contract from the spine plus non-breaking optional extras (``--root``,
+``--backend``, ``--limit``...). Global ``--json`` / ``--config`` / ``--state-dir``
+flags are attached by the spine itself after registration.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from aitopsy.commands.bench_schedule import run_bench, run_schedule
+from aitopsy.commands.claim_audit import run_claim_audit
+from aitopsy.commands.curation_args import CURATION_HANDLERS
+from aitopsy.commands.import_cmd import run_import
+from aitopsy.commands.next_cmd import run_answer, run_next
+from aitopsy.commands.probe_doctor import run_doctor, run_probe
+from aitopsy.commands.proposals_apply import run_apply, run_proposals, run_revert
+from aitopsy.commands.run_work import run_execute, run_plan, run_work
+from aitopsy.commands.show_report import run_report, run_show
+from aitopsy.commands.verify_sync import run_sync, run_verify
+from aitopsy.commands.wave9_args import STDIO_HANDLERS, WAVE9_HANDLERS
+from aitopsy.config import InferenceConfig
+
+ArgSpec = tuple[tuple[str, ...], dict[str, Any]]
+
+
+def _opt(*flags: str, **kwargs: Any) -> ArgSpec:
+    return flags, kwargs
+
+
+def run_search(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy search`` (imported lazily: the read-only engine lives in aitopsy.mcp)."""
+    from aitopsy.commands.search_cmd import run_search as impl
+
+    return impl(args, ctx)
+
+
+def run_review_loss(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy review-loss`` (lazy: the read-only review modules load only when run)."""
+    from aitopsy.commands.review_cmd import run_review_loss as impl
+
+    return impl(args, ctx)
+
+
+def run_lessons(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy lessons`` (lazy: shares the read-only engine of ``aitopsy search``)."""
+    from aitopsy.commands.review_cmd import run_lessons as impl
+
+    return impl(args, ctx)
+
+
+def run_review_repeats(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy review-repeats`` (lazy: shares the read-only engine of ``aitopsy lessons``)."""
+    from aitopsy.commands.review_repeats_cmd import run_review_repeats as impl
+
+    return impl(args, ctx)
+
+
+def run_review_signals(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy review-signals`` (lazy: the read-only review engine loads only when run)."""
+    from aitopsy.commands.review_signals_cmd import run_review_signals as impl
+
+    return impl(args, ctx)
+
+
+def run_carry_withdrawals(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy carry-withdrawals`` (lazy: the sealed reader loads only when it runs)."""
+    from aitopsy.commands.carry_cmd import run_carry_withdrawals as impl
+
+    return impl(args, ctx)
+
+
+def run_transcripts_mcp(args: Any, ctx: Any, *, err: Any = None) -> int:
+    """``aitopsy transcripts-mcp`` (protocol command; bypasses the JSON envelope)."""
+    from aitopsy.transcripts_mcp import run_transcripts_mcp as impl
+
+    return impl(args, ctx, err=err)
+
+
+def run_transcripts(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy transcripts`` (lazy: the source readers load only when it runs)."""
+    from pathlib import Path
+
+    from aitopsy.transcripts import SOURCES, export_transcripts
+
+    roots = getattr(args, "roots", None)
+    hide = getattr(args, "hide_list", None)
+    srcs = getattr(args, "sources", None)
+    return export_transcripts(
+        ctx.config, Path(args.out), roots=[Path(r) for r in roots] if roots else None,
+        hide_list=Path(hide) if hide else None,
+        time_zone=getattr(args, "time_zone", None), machine=getattr(args, "machine", None),
+        sources=tuple(srcs) if srcs else SOURCES,
+        isolated=getattr(args, "isolated", None),
+        unknown_workspace=getattr(args, "unknown_workspace", None),
+        tool_paths=getattr(args, "tool_paths", None),
+        detail=getattr(args, "detail", None),
+    )
+
+
+_ROOTS = _opt(
+    "--root",
+    dest="roots",
+    action="append",
+    metavar="DIR",
+    help="replace automatic profile discovery with these directories "
+         "(repeatable, first directory acts as home)",
+)
+_BACKEND = _opt(
+    "--backend",
+    choices=InferenceConfig.CHOICES["mode"],
+    default=None,
+    help="override [inference].mode for this invocation",
+)
+_TARGET_ROOT = _opt(
+    "--root", default=None, metavar="DIR", help="root that patch targets resolve against"
+)
+
+EXTRA_ARGS: dict[str, tuple[ArgSpec, ...]] = {
+    "probe": (
+        _ROOTS,
+        _opt("--offline", action="store_true", help="skip local endpoint probing"),
+        _opt("--no-record", action="store_true", help="do not register stores on the board"),
+    ),
+    "doctor": (_opt("--strict", action="store_true", help="exit 4 when any check fails"),),
+    "import-export": (
+        _opt(
+            "--provider",
+            choices=("chatgpt", "claude", "grok", "gemini", "perplexity"),
+            default=None,
+            help="override provider auto-detection",
+        ),
+    ),
+    "plan-run": (
+        _ROOTS,
+        _opt("--exclude", action="append", metavar="GLOB", help="exclude matching paths"),
+    ),
+    "run": (_BACKEND,),
+    "hook": (_BACKEND,),
+    "work": (_opt("--worker", default=None, help="stable worker id for claims"),),
+    "show": (
+        _opt(
+            "--project",
+            default=None,
+            help="requesting project compartment (default: inferred from the span)",
+        ),
+        _opt(
+            "--lane",
+            choices=("cloud", "local_only", "private"),
+            default=None,
+            help="destination privacy lane of the reader (default: private, local terminal)",
+        ),
+        _opt(
+            "--run",
+            dest="run_id",
+            default=None,
+            metavar="ID",
+            help="open the version this run froze (its pinned evidence), read-only; "
+                 "needs --project",
+        ),
+    ),
+    "report": (_opt("--limit", type=int, default=5, help="top-N proposals to include"),),
+    "bench": (_BACKEND,),
+    "proposals": (
+        _opt("--limit", type=int, default=20, help="maximum proposals to list"),
+        _opt(
+            "--status",
+            default=None,
+            choices=("OPEN", "ACCEPTED", "REJECTED", "APPLIED", "REVERTED", "SUPERSEDED"),
+        ),
+        _opt("--dry-run", action="store_true", help="compact: report without writing"),
+        _opt("--no-preview-check", action="store_true",
+             help="compact: skip the apply --preview check of the surviving OPEN proposals"),
+    ),
+    "apply": (_TARGET_ROOT,),
+    "revert": (
+        _TARGET_ROOT,
+        _opt("--force", action="store_true", help="restore even user-edited targets"),
+    ),
+    "verify": (_opt("--run", dest="run_id", default=None, help="run id (default: latest)"),),
+    "schedule": (
+        _opt("--cadence", choices=("nightly", "weekly"), default=None),
+        _opt(
+            "--flavor",
+            choices=("systemd", "launchd", "windows", "cron"),
+            default=None,
+            help="scheduler format (default: this platform's native scheduler)",
+        ),
+    ),
+}
+
+HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
+    "next": run_next,
+    "answer": run_answer,
+    "probe": run_probe,
+    "doctor": run_doctor,
+    "import-export": run_import,
+    "plan-run": run_plan,
+    "run": run_execute,
+    "work": run_work,
+    "show": run_show,
+    "search": run_search,
+    "review-loss": run_review_loss,
+    "lessons": run_lessons,
+    "review-repeats": run_review_repeats,
+    "review-signals": run_review_signals,
+    "audit-claims": run_claim_audit,
+    "report": run_report,
+    "bench": run_bench,
+    "proposals": run_proposals,
+    "apply": run_apply,
+    "revert": run_revert,
+    "verify": run_verify,
+    "sync": run_sync,
+    "schedule": run_schedule,
+    "carry-withdrawals": run_carry_withdrawals,
+    "transcripts": run_transcripts,
+    "transcripts-mcp": run_transcripts_mcp,
+    **WAVE9_HANDLERS,
+    **CURATION_HANDLERS,
+}
+
+
+def register_commands(subparsers: Any) -> None:
+    """Register every planned command with its real handler (called by the CLI spine)."""
+    from aitopsy.cli import PLANNED_COMMANDS  # local: the spine imports us lazily
+
+    missing = set(PLANNED_COMMANDS) - set(HANDLERS)
+    if missing:  # pragma: no cover - guarded by tests
+        raise RuntimeError(f"commands without handlers: {sorted(missing)}")
+    for name, (help_text, specs) in PLANNED_COMMANDS.items():
+        parser = subparsers.add_parser(name, help=help_text, description=help_text)
+        for flags, kwargs in (*specs, *EXTRA_ARGS.get(name, ())):
+            parser.add_argument(*flags, **kwargs)
+        parser.set_defaults(handler=HANDLERS[name])
+        if name in STDIO_HANDLERS or name == "transcripts-mcp":
+            parser.set_defaults(
+                stdio_handler=STDIO_HANDLERS.get(name, run_transcripts_mcp)
+            )
+
+
+__all__ = ["EXTRA_ARGS", "HANDLERS", "register_commands"]

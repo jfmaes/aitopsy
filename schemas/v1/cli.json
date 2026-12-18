@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aitopsy:schema:v1:cli",
+  "title": "aitopsy CLI --json envelope",
+  "description": "Every `aitopsy <command> --json` invocation writes exactly one envelope to stdout. The process exit code always equals error.exit_code (or 0 on success).",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/success" },
+    { "$ref": "#/$defs/failure" }
+  ],
+  "$defs": {
+    "arguments": {
+      "description": "Argument shape of every command. Global --json/--config/--state-dir are accepted before or after every command. `mcp serve` and `transcripts-mcp` reject --json with exit 2 and speak MCP JSON-RPC instead of this envelope. search, show, audit-claims, review-loss, lessons, review-repeats, review-signals, verify and replay never migrate the board.",
+      "type": "object",
+      "properties": {
+        "next": { "const": "next" },
+        "answer": { "const": "answer QUESTION_ID VALUE" },
+        "probe": { "const": "probe [--root DIR]... [--offline] [--no-record]" },
+        "doctor": { "const": "doctor [--strict]" },
+        "import-export": { "const": "import-export PATH [--provider {chatgpt,claude,grok,gemini,perplexity}]" },
+        "plan-run": { "const": "plan-run [--preset {fast,balanced,deep}] [--budget TOKENS] [--root DIR]... [--exclude GLOB]..." },
+        "run": { "const": "run [--plan ID] [--resume] [--pilot] [--incremental] [--store ID] [--backend MODE]" },
+        "work": { "const": "work claim [--run RUN_ID] [--out PATH] [--worker ID] | work submit LEASE_ID (FILE | -) | work release LEASE_ID" },
+        "report": { "const": "report [--full] [--limit N]  (the Tier-0 report is the default; its explicit flag is listed by `aitopsy report --help`)" },
+        "bench": { "const": "bench [--canary] [--backend {none,openai_compat,cloud,work_pull,cli_driver}]" },
+        "apply": { "const": "apply --proposal PROPOSAL_ID [--preview | --commit] [--root DIR]" },
+        "revert": { "const": "revert JOURNAL_ID [--root DIR] [--force]" },
+        "verify": { "const": "verify [--level {quick,all}] [--run RUN_ID]  (all = I1-I18)" },
+        "sync": { "const": "sync [--run RUN_ID] [--retry]" },
+        "schedule": { "const": "schedule {install,uninstall,status} [--cadence {nightly,weekly}] [--flavor {systemd,launchd,windows,cron}]  (writes local files only; host activation is separate)" },
+        "hook": { "const": "hook session-end [--store ID] [--harness ID] [--backend MODE]" },
+        "liveness": { "const": "liveness [--workspace DIR] [--run ID] [--retract-stale]" },
+        "interventions": { "const": "interventions {list,evaluate} [--intervention ID]" },
+        "mcp": { "const": "mcp serve [--project KEY] [--max-lane {cloud,local_only,private}] [--workspace DIR]" },
+        "search": { "const": "search QUERY (--project KEY | --workspace DIR) [--max-lane {cloud,local_only,private}] [--limit N] [--offset N] | search --browse (--project KEY | --workspace DIR) [--kind KIND] [--bucket BUCKET] [--max-lane {cloud,local_only,private}] [--limit N] [--offset N] | search --list-projects [--with-evidence [--max-lane {cloud,local_only,private}]]  (--browse: --offset is a position and --limit 0 prints counts only)" },
+        "show": { "const": "show (SPAN_REF | canonical:DOC_KEY@BLOB) [--project KEY] [--lane {cloud,local_only,private}] | show SPAN_REF --run ID --project KEY [--lane {cloud,local_only,private}]" },
+        "audit-claims": { "const": "audit-claims [[--run ID] [--harness NAME] | --antigravity-root BRAIN ... [--before TIME]] [--term TEXT]... [--limit N]" },
+        "review-loss": { "const": "review-loss [--run ID] [--quarantine] [--limit N] [--offset N]" },
+        "lessons": { "const": "lessons [QUERY] (--project KEY | --workspace DIR) [--max-lane {cloud,local_only,private}] [--run ID] [--status {all,confirmed,regressed,failed_attempt,unverified,pass_without_change,unresolved}] [--limit N] [--offset N] [--scan-offset N] | lessons --list-projects" },
+        "review-repeats": { "const": "review-repeats [QUERY] (--project KEY | --workspace DIR) [--run ID] [--max-lane {cloud,local_only,private}] [--limit N] [--offset N] | review-repeats --list-projects" },
+        "review-signals": { "const": "review-signals [QUERY] (--project KEY | --workspace DIR | --store STORE_ID [--unassigned]) [--run RUN] [--max-lane {cloud,local_only,private}] [--coverage {all,cited,uncited}] [--category {correction,decision,constraint,preference,workflow,explanation,reported_failure,reported_success,question,technical_context,other}] [--limit N] [--offset N] | review-signals --list-sources [--unassigned] --max-lane private  (--store and --list-sources need --max-lane private)" },
+        "replay": { "const": "replay (--verify | --refold) [--run ID]" },
+        "adapter": { "const": "adapter {list | init NAME --kind {source,sink} [--dir DIR] | verify ADAPTER_ID [--roots DIR ...]}" },
+        "proposals": { "const": "proposals {list,show,compact} [PROPOSAL_ID] [--ranked] [--limit N] [--status STATUS] [--dry-run] [--no-preview-check]" },
+        "suppress": { "const": "suppress [--ids ID[,ID...]]... [--ids-file PATH] [--conv-ids CONV[,CONV...]]... [--sql-conv-ids SQL] [--evidence CONV:START-END]... [--cohort NAME] [--reason {TIER0_COMPLIANCE,PROJECT_STOPPED,BIO_CORRECTION,NOISE_COHORT,OPERATOR_RETRACT}] [--backfill-retracted] [--no-cascade] [--re-envelope [--rekind]] [--dry-run]" },
+        "re-envelope": { "const": "re-envelope [--run ID | --ids ID[,ID...]...] [--rekind] [--dry-run]" },
+        "pin-runs": { "const": "pin-runs [--run ID]... [--dry-run]" },
+        "federate-specs": { "const": "federate-specs [--manifest PATH] [--only DOC_KEY]... [--dry-run] [--purge-missing]" },
+        "carry-withdrawals": { "const": "carry-withdrawals --from-state DIR [--commit]  (--commit needs an explicit --state-dir)" },
+        "transcripts": { "const": "transcripts --out DIR [--hide-list FILE] [--root DIR]... [--tz ZONE] [--machine NAME] [--source NAME]... [--isolated {skip,hidden,open}] [--unknown-workspace {skip,hidden,open}] [--tool-paths {skip,hidden,open}] [--detail {prose,full}]" },
+        "transcripts-mcp": { "const": "transcripts-mcp --root DIR [--host HOST] [--port PORT] [--cf-access-config FILE] [--allowed-host HOST]... [--stdio] [--allow-unauthenticated-loopback]" }
+      }
+    },
+    "command": {
+      "type": ["string", "null"],
+      "enum": [
+        null, "next", "answer", "probe", "doctor", "import-export", "plan-run", "run", "work",
+        "show", "search", "audit-claims", "review-loss", "lessons", "review-repeats", "review-signals", "report", "bench", "proposals", "apply", "revert", "verify", "sync", "schedule",
+        "hook", "liveness", "interventions", "mcp", "replay", "adapter",
+        "suppress", "re-envelope", "pin-runs", "federate-specs", "carry-withdrawals", "transcripts", "transcripts-mcp"
+      ]
+    },
+    "success": {
+      "type": "object",
+      "required": ["ok", "command", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "const": true },
+        "command": { "$ref": "#/$defs/command" },
+        "data": { "type": "object" }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "required": ["ok", "command", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "ok": { "const": false },
+        "command": { "$ref": "#/$defs/command" },
+        "error": { "$ref": "#/$defs/error" }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "message", "exit_code", "details"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "message": { "type": "string", "minLength": 1 },
+        "exit_code": {
+          "type": "integer",
+          "enum": [1, 2, 3, 4, 5, 6],
+          "description": "1 internal bug, 2 usage/config, 3 missing dependency/access, 4 coverage/verification, 5 retryable backend/sink, 6 policy/budget."
+        },
+        "details": { "type": "object" }
+      }
+    },
+    "carryWithdrawalsCounter": { "type": "integer", "minimum": 0 },
+    "carryWithdrawals": {
+      "description": "The complete `carry-withdrawals --json` data object: a schema id, two booleans, closed integer counters and one fixed text. It never holds an id, reference, name, path, policy, term, raw error or input. See docs/carry-withdrawals.md for every counter.",
+      "type": "object",
+      "required": ["schema", "dry_run", "commit", "source", "matched", "absent", "ambiguous", "unresolved", "target", "review", "next"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "aitopsy.carry-withdrawals.v1" },
+        "dry_run": { "type": "boolean" },
+        "commit": { "type": "boolean" },
+        "source": {
+          "type": "object",
+          "required": ["evidence_blocks", "whole_blocks", "range_blocks", "tombstones", "decision_tombstones", "artifact_tombstones", "map_tombstones", "tombstone_refs", "conversations"],
+          "additionalProperties": false,
+          "properties": {
+            "evidence_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "whole_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "range_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "tombstones": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "decision_tombstones": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "artifact_tombstones": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "map_tombstones": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "tombstone_refs": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "conversations": { "$ref": "#/$defs/carryWithdrawalsCounter" }
+          }
+        },
+        "matched": {
+          "type": "object",
+          "required": ["conversations", "whole_blocks", "ranges", "ranges_exact", "ranges_moved", "ranges_repeated", "ranges_withheld", "ranges_unanchored", "tombstones"],
+          "additionalProperties": false,
+          "properties": {
+            "conversations": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "whole_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "ranges": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "ranges_exact": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "ranges_moved": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "ranges_repeated": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "ranges_withheld": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "ranges_unanchored": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "tombstones": { "$ref": "#/$defs/carryWithdrawalsCounter" }
+          }
+        },
+        "absent": {
+          "type": "object",
+          "required": ["conversations", "whole_blocks", "ranges", "tombstones"],
+          "additionalProperties": false,
+          "properties": {
+            "conversations": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "whole_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "ranges": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "tombstones": { "$ref": "#/$defs/carryWithdrawalsCounter" }
+          }
+        },
+        "ambiguous": {
+          "type": "object",
+          "required": ["conversations"],
+          "additionalProperties": false,
+          "properties": {
+            "conversations": { "$ref": "#/$defs/carryWithdrawalsCounter" }
+          }
+        },
+        "unresolved": {
+          "type": "object",
+          "required": ["tombstones_without_refs", "digest_only", "tombstones_partial", "unusable_refs", "unusable_rows"],
+          "additionalProperties": false,
+          "properties": {
+            "tombstones_without_refs": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "digest_only": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "tombstones_partial": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "unusable_refs": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "unusable_rows": { "$ref": "#/$defs/carryWithdrawalsCounter" }
+          }
+        },
+        "target": {
+          "type": "object",
+          "required": ["conversations", "whole_blocks", "range_blocks", "conservative_blocks", "planned", "existing", "additions", "added"],
+          "additionalProperties": false,
+          "properties": {
+            "conversations": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "whole_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "range_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "conservative_blocks": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "planned": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "existing": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "additions": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+            "added": { "$ref": "#/$defs/carryWithdrawalsCounter" }
+          }
+        },
+        "review": { "$ref": "#/$defs/carryWithdrawalsCounter" },
+        "next": {
+          "enum": [
+            "Preview only: nothing was written. Review absent, ambiguous and unresolved counters, then rerun with --commit and an explicit --state-dir before any `aitopsy work claim`.",
+            "Nothing to add: the target already holds every block this older profile maps to. Review absent, ambiguous and unresolved counters before any `aitopsy work claim`.",
+            "Recorded. Run the same command without --commit: it must report additions 0 before any `aitopsy work claim`."
+          ]
+        }
+      }
+    },
+    "carryWithdrawalsError": {
+      "description": "Error codes of `carry-withdrawals`: each has one fixed message and empty details. Argument parsing and --config loading happen in the CLI spine first and keep its usage_error/config_error codes.",
+      "enum": [
+        "carry_source_missing", "carry_source_unsafe", "carry_source_unreadable", "carry_source_unsupported",
+        "carry_source_pending", "carry_source_changed", "carry_source_too_large", "carry_target_missing",
+        "carry_target_unsafe", "carry_target_unreadable", "carry_target_unsupported", "carry_target_busy",
+        "carry_target_not_fresh", "carry_same_board", "carry_commit_needs_state_dir", "carry_failed"
+      ]
+    }
+  }
+}

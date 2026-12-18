@@ -1,0 +1,51 @@
+"""Read-only discovery: multi-OS root resolution and bounded store scanning."""
+
+from aitopsy.discovery.roots import (
+    EXPORT_DROP_DIRS,
+    PLATFORM_KEYS,
+    ROOT_MATRIX,
+    PathFilter,
+    configured_filter,
+    detect_platform_key,
+    discover_windows_home,
+    expand_matrix,
+    home_roots,
+    override_roots,
+    path_filter,
+    resolve_roots,
+    windows_path_to_wsl,
+)
+from aitopsy.discovery.scanner import (
+    TRUNCATED,
+    ScanIssue,
+    ScanReport,
+    bounded_walk,
+    classify,
+    path_size,
+    scan,
+    sorted_files,
+)
+
+__all__ = [
+    "EXPORT_DROP_DIRS",
+    "PLATFORM_KEYS",
+    "ROOT_MATRIX",
+    "TRUNCATED",
+    "PathFilter",
+    "ScanIssue",
+    "ScanReport",
+    "bounded_walk",
+    "classify",
+    "configured_filter",
+    "detect_platform_key",
+    "discover_windows_home",
+    "expand_matrix",
+    "home_roots",
+    "override_roots",
+    "path_filter",
+    "path_size",
+    "resolve_roots",
+    "scan",
+    "sorted_files",
+    "windows_path_to_wsl",
+]

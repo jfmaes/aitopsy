@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aitopsy:schema:v1:manifest",
+  "title": "ChatManifest",
+  "description": "Frozen per-snapshot listing of native conversations; the raw input to the coverage denominator.",
+  "type": "object",
+  "required": ["schema", "snapshot_id", "store_id", "adapter_id", "created_at", "chats", "unreadable"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "manifest.v1" },
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "store_id": { "type": "string", "minLength": 1 },
+    "adapter_id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+    "store_status": {
+      "type": "string",
+      "enum": ["READY", "DETECTED_UNSUPPORTED", "LOCKED", "EMPTY"]
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "snapshot_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "chats": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/nativeChatRef" }
+    },
+    "unreadable": {
+      "description": "Locators that could not be decoded; they stay visible instead of being silently omitted.",
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "$defs": {
+    "nativeChatRef": {
+      "type": "object",
+      "required": ["native_id", "locator"],
+      "additionalProperties": false,
+      "properties": {
+        "native_id": { "type": "string", "minLength": 1 },
+        "locator": { "type": "string", "minLength": 1 },
+        "title": { "type": ["string", "null"] },
+        "project_hint": { "type": ["string", "null"] },
+        "turn_count": { "type": "integer", "minimum": 0 },
+        "branch_id": { "type": ["string", "null"] },
+        "started_at": { "type": ["string", "null"] },
+        "ended_at": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

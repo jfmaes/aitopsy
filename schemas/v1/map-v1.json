@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:aitopsy:schema:v1:map-v1",
+  "title": "Map submission (map.v1)",
+  "description": "Payload for aitopsy work submit. The CLI supplies the lease separately. An optional pack_id or lease_token must match it. Return exactly one disposition per leased unit. The kernel checks the quotes and generates citations.",
+  "type": "object",
+  "required": ["schema", "dispositions"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "map.v1" },
+    "pack_id": { "type": "string", "pattern": "^pk_[0-9a-f]{20}$" },
+    "lease_token": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+    "model_id": { "type": "string" },
+    "prompt_version": { "type": "string" },
+    "usage": {
+      "description": "Optional metering from the worker. Include total input and output tokens for all requests in this pack. Omit for the planned estimate.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "cost_usd": { "type": "number", "minimum": 0 }
+      }
+    },
+    "dispositions": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/disposition" }
+    }
+  },
+  "$defs": {
+    "spanRef": {
+      "type": "string",
+      "pattern": "^[^#@\\n]+:[0-9]+-[0-9]+#[0-9]+-[0-9]+@[0-9a-f]{8}$"
+    },
+    "terminalState": {
+      "type": "string",
+      "enum": [
+        "MAPPED_SIGNAL", "MAPPED_NO_SIGNAL", "EXCLUDED_DUPLICATE_LINEAGE",
+        "EXCLUDED_DUPLICATE_PREFIX", "EXCLUDED_USER", "EXCLUDED_PRIVATE_DEFERRED",
+        "EXCLUDED_BUDGET_DEFERRED", "EXCLUDED_EMPTY", "UNPARSEABLE", "QUARANTINED"
+      ]
+    },
+    "disposition": {
+      "type": "object",
+      "required": ["unit", "state", "knowledge_verdict", "tail_receipt", "episodes"],
+      "additionalProperties": false,
+      "properties": {
+        "unit": { "type": "string", "pattern": "^.+/[0-9]+$" },
+        "state": { "enum": ["MAPPED_SIGNAL", "MAPPED_NO_SIGNAL"] },
+        "knowledge_verdict": { "enum": ["SIGNAL", "NO_SIGNAL"] },
+        "tail_receipt": {
+          "description": "Exact first 8 words of the CLI-selected turn in the final 15% of the unit.",
+          "type": "object",
+          "required": ["turn", "first_words"],
+          "additionalProperties": false,
+          "properties": {
+            "turn": { "type": "integer", "minimum": 0 },
+            "first_words": { "type": "string", "minLength": 1 }
+          }
+        },
+        "gist_terms": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "candidates": { "type": "array", "items": { "$ref": "#/$defs/candidate" } },
+        "episodes": { "type": "array", "items": { "$ref": "#/$defs/episode" } }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "knowledge_verdict": { "const": "NO_SIGNAL" } } },
+          "then": {
+            "required": ["gist_terms"],
+            "properties": {
+              "state": { "const": "MAPPED_NO_SIGNAL" },
+              "gist_terms": { "description": "Supply at least two distinct content terms when available. The kernel adjusts the minimum for very short units." },
+              "candidates": { "maxItems": 0 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "knowledge_verdict": { "const": "SIGNAL" } } },
+          "then": {
+            "required": ["candidates"],
+            "properties": { "candidates": { "minItems": 1 }, "state": { "const": "MAPPED_SIGNAL" } }
+          }
+        }
+      ]
+    },
+    "candidate": {
+      "type": "object",
+      "required": ["kind", "claim", "quote", "anchors"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "knowledge_doc", "skill", "workflow", "hook", "rule", "prompt_template",
+            "memory_map", "config_patch", "preference"
+          ]
+        },
+        "claim": {
+          "description": "At most 40 words. For a whole-sentence quote it repeats the quote exactly.",
+          "type": "string", "minLength": 1, "maxLength": 420
+        },
+        "rationale": { "type": ["string", "null"] },
+        "quote": {
+          "description": "Usually 8-20 consecutive words copied verbatim from one visible turn; a complete short typed instruction, correction or self-report may be quoted whole. A longer quote must be one whole visible sentence of 21-40 words and at most 420 characters, copied byte for byte with quote_turn set and an identical claim, from a human_typed turn (knowledge_doc, memory_map, rule or preference) or an assistant technical observation (knowledge_doc or memory_map).",
+          "type": "string", "minLength": 1, "maxLength": 420
+        },
+        "quote_turn": {
+          "description": "Optional absolute index of the single visible turn the quote is copied from; it must lie inside the leased unit. Omitted by legacy workers.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "span_ref": {
+          "$ref": "#/$defs/spanRef",
+          "description": "Optional legacy field. The kernel always derives its own citation from the visible quote."
+        },
+        "anchors": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "task_class": { "type": ["string", "null"] },
+        "correction": { "type": ["string", "null"] },
+        "recommended_lane": { "enum": ["cloud", "local_only", "private", null] },
+        "bucket": { "type": ["string", "null"] },
+        "sensitivity_reason": { "type": ["string", "null"] }
+      }
+    },
+    "episode": {
+      "type": "object",
+      "required": ["turn_start", "turn_end", "intent", "outcome"],
+      "additionalProperties": false,
+      "properties": {
+        "turn_start": { "type": "integer", "minimum": 0 },
+        "turn_end": { "type": "integer", "minimum": 0 },
+        "intent": { "type": "string", "minLength": 1 },
+        "gist": { "type": ["string", "null"] },
+        "bucket": { "type": ["string", "null"] },
+        "outcome": { "enum": ["resolved", "partial", "abandoned", "unknown"] },
+        "task_class": { "type": ["string", "null"] },
+        "corrections": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}
