@@ -33,14 +33,17 @@ The demo builds two synthetic Claude Code sessions in a temporary folder, runs `
 
 ## Install
 
-Install directly from the `v0.2.0` GitHub Release wheel (verify against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/tag/v0.2.0)):
+Available on [PyPI](https://pypi.org/project/aitopsy/) (or verify the wheel against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/tag/v0.2.0)):
 
 ```bash
 # Recommended (uv)
-uv tool install "https://github.com/jfmaes/aitopsy/releases/download/v0.2.0/aitopsy-0.2.0-py3-none-any.whl"
+uv tool install aitopsy
+
+# Run once without installing
+uvx aitopsy probe --offline --no-record --root ~ --json
 
 # Or pip
-pip install "https://github.com/jfmaes/aitopsy/releases/download/v0.2.0/aitopsy-0.2.0-py3-none-any.whl"
+pip install aitopsy
 ```
 
 ---
