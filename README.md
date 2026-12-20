@@ -2,18 +2,35 @@
   <img src="https://raw.githubusercontent.com/jfmaes/aitopsy/assets/aitopsy-banner.png" alt="aitopsy — forensic flight recorder for AI coding agent transcripts" width="100%" />
 </p>
 
+<p align="center">
+  <a href="https://pypi.org/project/aitopsy/"><img src="https://img.shields.io/pypi/v/aitopsy?color=38bdf8&label=PyPI" alt="PyPI" /></a>
+  <a href="https://github.com/jfmaes/aitopsy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jfmaes/aitopsy/ci.yml?branch=main&label=CI" alt="CI" /></a>
+  <a href="https://github.com/jfmaes/aitopsy/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-34d399" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/runtime%20deps-0-a78bfa" alt="Zero runtime dependencies" />
+  <img src="https://img.shields.io/badge/python-3.11%2B-3b82f6" alt="Python 3.11+" />
+</p>
+
 # aitopsy
 
 > "All tests pass now."
 >
 > "Wonderful. Which tests?"
 
-**Local flight recorder and cross-harness transcript mirror for AI coding agents.**
-`aitopsy` checks agent completion claims against real tool results, mirrors 15 coding-agent and web-export formats into clean Markdown + single-file SQLite/FTS5 telemetry, and serves them over read-only MCP.
+**One privacy-first flight recorder, automagic recall engine, and SQLite telemetry mirror across every AI coding agent you use.**
+
+Retroactively mirrors **15 coding-agent harnesses and web exports** (Claude Code, Codex, Cursor, Antigravity, OpenCode, T3 Code, Grok Build, Gemini CLI, VS Code Chat, Aider, ChatGPT/Claude.ai exports) into clean Markdown + single-file FTS5 `telemetry.sqlite` — scrubbing secrets, isolating private repos, catching unverified `"tests pass"` claims, auto-recalling relevant past sessions on every prompt, and delta-syncing across machines.
 
 **Python 3.11+ · MIT · Zero third-party runtime dependencies (`dependencies = []`) · Read-only on live chat stores.**
 
 Read the launch writeup: **[Aitopsy: Your AI Chat History Is a Crime Scene](https://jfmaes.me/blog/aitopsy-your-ai-chat-history-is-a-crime-scene)**
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/jfmaes/aitopsy/assets/aitopsy-flow.png" alt="aitopsy architecture: 15 harnesses -> privacy airlock -> open/ and hidden/ SQLite lanes -> prompt hooks, HTTP delta sync, MCP, and RAG change feed" width="100%" />
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/jfmaes/aitopsy/assets/aitopsy-recall-demo.png" alt="aitopsy v0.4.0 demo: sub-20ms direct-FTS5 recall, multi-harness hook status, fake-pass audit, and incremental RAG change feed" width="100%" />
+</p>
 
 ---
 
