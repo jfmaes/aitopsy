@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -138,6 +138,15 @@ class AntigravityAdapter(BaseAdapter):
     @staticmethod
     def _store_kind(path: Path) -> str:
         return "protobuf_dir" if path.name == "conversations" else "brain_dir"
+
+    def member_filter(self, source_path: str | Path) -> Callable[[str], bool] | None:
+        base = super().member_filter(source_path)
+        p = Path(source_path)
+        if p.suffix.lower() == ".db" or self._store_kind(p) != "brain_dir":
+            return base
+        if base is None:
+            return agtr.is_admitted_brain_member
+        return lambda rel: agtr.is_admitted_brain_member(rel) and base(rel)
 
     def discover(self, roots: DiscoveryRoots) -> Iterator[StoreCandidate]:
         self.ensure_bound(roots)  # never replaces the scan's configured filter

@@ -18,7 +18,7 @@ from pathlib import Path
 import check_hygiene
 
 SMOKE = """
-import json, runpy, sys
+import importlib.resources, json, runpy, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import aitopsy
@@ -34,6 +34,9 @@ if any(bool(value) != (sys.argv[3] == 'local') for value in (SINKS, RESTRICTIONS
     raise RuntimeError("unexpected deployment settings")
 if not load_migrations():
     raise RuntimeError("missing packaged SQL")
+skill = importlib.resources.files("aitopsy").joinpath("skills", "aitopsy", "SKILL.md")
+if "name: aitopsy" not in skill.read_text(encoding="utf-8"):
+    raise RuntimeError("packaged Agent Skill is missing or unreadable")
 required = {f"I{i}" for i in range(1, 19)}
 if not required.issubset(CHECKS) or set(LEVELS["all"]) != set(CHECKS):
     raise RuntimeError("incomplete verification checks in package")
@@ -43,6 +46,10 @@ for name, module, factory, _ in SINKS:
         raise RuntimeError("incomplete deployment")
 runpy.run_path(sys.argv[4], run_name="__main__")
 """
+
+
+SKILL_SOURCE = "skills/aitopsy/SKILL.md"  # sdist path
+SKILL_WHEEL = "aitopsy/skills/aitopsy/SKILL.md"  # its force-included wheel path
 
 
 def require(ok: bool, message: str) -> None:
@@ -79,9 +86,10 @@ def verify_pair(dist: Path, *, local: bool = False) -> dict:
             "LICENSE",
             "scripts/check_hygiene.py",
             "examples/offline_demo.py",
+            SKILL_SOURCE,
         ):
             require(prefix + path in sources, f"source distribution is missing {path}")
-        for path in ("aitopsy/cli.py", "aitopsy/schemas/v1/cli.json"):
+        for path in ("aitopsy/cli.py", "aitopsy/schemas/v1/cli.json", SKILL_WHEEL):
             require(path in members, f"wheel is missing {path}")
         require(
             any(f.endswith(".dist-info/licenses/LICENSE") for f in members), "wheel has no license"
@@ -91,24 +99,23 @@ def verify_pair(dist: Path, *, local: bool = False) -> dict:
             b"aitopsy=aitopsy.cli:main" in wz.read(entry).replace(b" ", b""),
             "missing console script",
         )
-        # Verify byte parity, including migrations and machine-readable contracts.
+        # Verify byte parity, including migrations, machine-readable contracts and the
+        # Agent Skill. ``expected`` maps each wheel member to its sdist source.
         runtime = {name for name in members if name.startswith("aitopsy/")}
-        expected = set()
+        expected: dict[str, str] = {}
         for path in sources:
             rel = path.removeprefix(prefix)
             if rel.startswith("src/aitopsy/"):
-                expected.add(rel.removeprefix("src/"))
-            if rel.startswith("schemas/"):
-                expected.add("aitopsy/" + rel)
-        require(runtime == expected, "wheel and sdist package inventories differ")
+                expected[rel.removeprefix("src/")] = rel
+            elif rel.startswith("schemas/"):
+                expected["aitopsy/" + rel] = rel
+            elif rel == SKILL_SOURCE:
+                expected[SKILL_WHEEL] = rel
+        require(runtime == set(expected), "wheel and sdist package inventories differ")
         for name in sorted(runtime):
-            rel = (
-                name.removeprefix("aitopsy/")
-                if name.startswith("aitopsy/schemas/")
-                else "src/" + name
-            )
             require(
-                wz.read(name) == tz.extractfile(prefix + rel).read(), f"content differs: {name}"
+                wz.read(name) == tz.extractfile(prefix + expected[name]).read(),
+                f"content differs: {name}",
             )
         example = tz.extractfile(prefix + "examples/offline_demo.py").read()
     with tempfile.TemporaryDirectory(prefix="aitopsy-check-") as tmp:

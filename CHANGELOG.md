@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.3.1 (2026-12-19)
+
+This release adds cold-equivalent incremental transcript refresh, mirror-native crime-scene
+auditing (`aitopsy audit-mirror`), zero-daemon `aitopsy hook mirror`, deterministic cross-chunk
+batching, and server/MCP concurrency hardening.
+
+### Incremental transcript mirror & deterministic batching
+- Per-chat / per-batch incremental cache stored outside the mirror under
+  `<cache_dir>/transcripts/<hash>.sqlite` (`0700`/`0600`, `journal_mode=DELETE`,
+  `PRAGMA secure_delete=ON`): re-reads only changed stores/members (Codex & Claude Code member
+  mode), always re-runs global `BackstopTracker`, cross-store copy/fork/worktree `_spread()`,
+  markers, and `place()`, and updates `telemetry.sqlite` incrementally with `secure_delete=ON`
+  so demoted/withdrawn open rows leave zero residual bytes.
+- Deterministic shared batch planner across serial and parallel Pass 1: linked fork/copy
+  components are never split across worker chunks (fixing cross-chunk fork privacy leakage).
+- `BackstopTracker` now uses a deterministic 64-bit `blake2b` session hash instead of salted
+  Python `hash()`, guaranteeing identical boilerplate detection across worker processes and
+  restarts.
+
+### Mirror-native audit, HTML report & zero-daemon hook installer
+- `aitopsy audit-mirror [--html FILE]`: zero-LLM, read-only crime-scene audit directly over
+  `telemetry.sqlite` reusing `DONE_CLAIM_RE` and `verification_gap` — outputs unverified
+  completion claim references (zero raw excerpts/commands), per-harness and per-model
+  reliability scorecards, daily activity/error trends, and optional self-contained zero-CDN
+  HTML report (`--html FILE`, CSP-hardened, `0600` on `--lane hidden`).
+- `aitopsy hook mirror`: zero-daemon one-shot session-end incremental refresh (`require_warm=True`,
+  optional `--push` on generation change, optional `--detach`, `[transcripts].out` config key).
+- `aitopsy hook install` / `uninstall`: preview-first, reversible installer that merges or
+  removes `aitopsy hook mirror --detach` under `hooks.Stop` in Claude Code
+  (`~/.claude/settings.json`) and/or Codex (`~/.codex/hooks.json`) without touching unrelated
+  user hooks (`--commit` required to write).
+
+### Remote server & MCP hardening
+- `ServerLaneStore`: per-machine reader-writer lock (`pack_committed_generation` holds shared
+  read lock against `withdraw_machine` / GC) and pointer `epoch` CAS returning HTTP `409 Conflict`
+  if a withdrawal occurred while a `PUT` was in flight.
+- `aitopsy server`: `BoundedSemaphore(2)` upload concurrency cap (`503` + `Retry-After`),
+  chunked body read enforcing `max_upload_bytes`, and 60s handler timeout.
+- `transcripts-mcp` & `/mcp`: 20s shared HTTP batch time budget passed through `TranscriptStore`
+  and `telemetry.py` queries plus `BoundedSemaphore(4)` concurrency cap on heavy telemetry tools.
+
+## 0.3.0 (2026-12-19)
+
+This release adds multi-machine central sync (`server`/`push`/`pull`, S3, Azure Blob, and
+private remote LanceDB), multi-core parallel streaming transcript export, faster secret/PII
+scanning, end-user CLI polish (`init`, `status`, `find`, `skill`), and stricter privacy guards.
+Standalone `aitopsy` remains zero-daemon and zero-dependency (`dependencies = []`).
+
+### Central server & remote sync
+- `aitopsy server --lane {open,private}`: single-lane stdlib HTTP sync + read-only `/mcp`
+  server with `.aitopsy-lane` root locks, immutable `generations/<machine>/<gen>/` staging,
+  atomic `pointers/<machine>.json` swaps, per-machine writer tokens (`[server.machine_tokens]`),
+  IPv6 `--host ::1` binding, and physical erasure on withdrawal.
+- `aitopsy push` / `aitopsy pull`: idempotent generation sync with fail-closed egress checks
+  (exact-origin `[sync].private_endpoint` for `private`, `allow_cloud_egress` for cloud `open`),
+  proxy/redirect refusal, `markdown_digest` verification, `.aitopsy-pull-cache` protection,
+  and authenticated withdrawal propagation.
+  - Safety guards: `push --machine X` now requires explicit `--withdraw` before erasing a
+    machine absent locally, and `push --lane open` refuses while any isolation mode is set to
+    `"open"` unless `--allow-isolated-open` is passed.
+- Optional object-store backends: `aitopsy[s3]` (AWS S3, Cloudflare R2, Garage, RustFS) with
+  path-style addressing + `before-send` exact-origin assertion, and `aitopsy[azure]` (Azure Blob
+  Storage) with sanitized error reporting that strips query strings / SAS signatures.
+- Private remote LanceDB: `s3://`, `az://`, and `https://` LanceDB sinks accept `private` lane
+  notes when backed by loopback or an exact-origin `[sync].private_endpoint` match with
+  `accept_private = true` (scheme-matched `storage_options` and environment proxy guard).
+
+### Performance & streaming export
+- Multi-process parallel Pass 1 / Pass 2 / Pass 3 transcript export (`[transcripts].workers`,
+  sharded SQLite `ATTACH` merge, per-conversation spill slicing, `StreamingTelemetryWriter`,
+  and `EXDEV`-safe atomic moves) + warm fast-path caching.
+- Faster policy hotpaths: bounded memo + ASCII NFKC fast-path in `restricted.py`, Unicode-safe
+  substring pre-gates in `secret_patterns.py`, streaming `codex` rollout reader, Antigravity
+  `brain/` scratch pruning, and T3 Code SQLite `instr()` link filtering.
+- Interactive `prose` vs `full` detail prompt in `aitopsy init` and unconfigured
+  `aitopsy transcripts` (non-blocking under `--json` or non-TTY).
+
+### Privacy controls & end-user UX
+- `.aitopsy-private` workspace markers now route unconditionally to `hidden/` across all
+  `isolated` modes (`skip`, `hidden`, `open`) and propagate across copies/forks.
+- Mid-run marker/git state race fixed: fast-path signatures record the exact workspace state
+  used during placement and skip writing when a post-run check differs.
+- New config knobs: `[transcripts].private_sources`, `[transcripts].scrub_hidden`, and
+  `[privacy].disabled_rules` (validated against `secret_patterns.py`).
+- New CLI commands & UX: `aitopsy init` (symlink-safe, template-aware `--force`),
+  `aitopsy status` (sub-second manifest dashboard with config-origin display, isolation-`open`
+  warnings, and opt-in `--scan`), `aitopsy find` (instant local FTS5 event search, `--files`,
+  `--summary`, `--days`), `aitopsy skill {show,install}` (bundled `skills/aitopsy/SKILL.md`),
+  and grouped root `--help` with clean human-readable output.
+
 ## 0.2.0
 
 This release adds local review commands, stricter claim checks and safer

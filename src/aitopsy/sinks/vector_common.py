@@ -128,14 +128,124 @@ def uri_destination(uri: str) -> str:
     return f"sink://lancedb/{parts.scheme.lower()}/{normalize_host(parts.hostname or '')}"
 
 
+_LANCEDB_SCHEME_ENDPOINT_KEYS: dict[str, tuple[str, ...]] = {
+    "s3": ("aws_endpoint", "endpoint"),
+    "s3a": ("aws_endpoint", "endpoint"),
+    "az": ("azure_storage_endpoint", "azure_endpoint"),
+    "abfs": ("azure_storage_endpoint", "azure_endpoint"),
+    "abfss": ("azure_storage_endpoint", "azure_endpoint"),
+}
+_LANCEDB_PROXY_OPTION_KEYS = frozenset(
+    {"proxy_url", "aws_proxy_url", "http_proxy", "https_proxy", "all_proxy"}
+)
+
+
+def lancedb_remote_endpoint(
+    uri: str, storage_options: dict[str, str] | None = None
+) -> str | None:
+    """Return the scheme-matched HTTP(S) endpoint backing a remote LanceDB URI, if any.
+
+    Strictly binds endpoint keys to the URI scheme so e.g. ``az://`` with
+    ``aws_endpoint=http://127.0.0.1:9`` or ``gs://`` with ``endpoint=...`` can
+    never spoof a private endpoint. Case-colliding keys in ``storage_options``
+    are rejected.
+    """
+    opts = storage_options or {}
+    lowered: dict[str, str] = {}
+    for k, v in opts.items():
+        lk = k.strip().lower()
+        if lk in lowered:
+            raise ConfigError(f"duplicate case-colliding lancedb storage_options key: {k!r}")
+        lowered[lk] = str(v).strip()
+
+    parsed = urlsplit(uri)
+    scheme = parsed.scheme.lower()
+    if scheme in ("http", "https") and parsed.hostname:
+        return uri.rstrip("/")
+    allowed_keys = _LANCEDB_SCHEME_ENDPOINT_KEYS.get(scheme)
+    if not allowed_keys:
+        return None
+    found = [lowered[k].rstrip("/") for k in allowed_keys if lowered.get(k)]
+    if len(set(found)) > 1:
+        raise ConfigError(
+            f"conflicting lancedb endpoint storage_options for scheme {scheme!r}"
+        )
+    return found[0] if found else None
+
+
+def check_lancedb_private_proxy_guard(
+    uri: str, storage_options: dict[str, str] | None = None
+) -> None:
+    """Fail closed if an env proxy or ``proxy_url`` option would intercept private LanceDB."""
+    import urllib.request
+
+    from aitopsy.errors import PolicyBlockedError
+    from aitopsy.inference.openai_compat import try_origin
+
+    opts = storage_options or {}
+    for k, v in opts.items():
+        if k.strip().lower() in _LANCEDB_PROXY_OPTION_KEYS and str(v).strip():
+            raise PolicyBlockedError(
+                f"refusing proxy option {k!r} on a private-lane LanceDB sink",
+                details={"rule": "lancedb.private_proxy_blocked"},
+            )
+    ep = lancedb_remote_endpoint(uri, opts)
+    if not ep:
+        return
+    origin = try_origin(ep)
+    if origin is None:
+        return
+    proxies = urllib.request.getproxies()
+    if not proxies:
+        return
+    scheme = origin.scheme.lower()
+    has_scheme_proxy = bool(proxies.get(scheme) or proxies.get("all"))
+    if has_scheme_proxy and not urllib.request.proxy_bypass(origin.host):
+        raise PolicyBlockedError(
+            "refusing to route private-lane LanceDB traffic through environment proxy; "
+            "unset HTTP_PROXY/HTTPS_PROXY or add the host to NO_PROXY",
+            details={"rule": "lancedb.private_env_proxy_blocked"},
+        )
+
+
+def lancedb_remote_is_private(
+    uri: str,
+    *,
+    storage_options: dict[str, str] | None = None,
+    private_endpoint: str | None = None,
+) -> bool:
+    """True iff a remote LanceDB URI targets loopback or ``[sync].private_endpoint``."""
+    from aitopsy.inference.openai_compat import matches_entry, try_origin
+
+    ep = lancedb_remote_endpoint(uri, storage_options)
+    if not ep:
+        return False
+    origin = try_origin(ep)
+    if origin is None:
+        return False
+    if is_loopback(origin.host):
+        return True
+    priv = (private_endpoint or "").strip()
+    return bool(priv and "://" in priv and matches_entry(ep, priv))
+
+
 def strict_lanes(
-    local: bool, options: dict[str, Any] | None, what: str, *, default_private: bool = False
+    local: bool,
+    options: dict[str, Any] | None,
+    what: str,
+    *,
+    default_private: bool = False,
+    private_remote: bool = False,
 ) -> tuple[PrivacyLane, ...]:
     """Lanes derived from the address; ``options.lanes`` may only narrow them."""
     opts = options or {}
-    if not local:
+    if not local and not private_remote:
         permitted: tuple[PrivacyLane, ...] = (PrivacyLane.CLOUD,)
         default = permitted
+    elif private_remote:
+        private_ok = accept_private_option(opts, what) if "accept_private" in opts else False
+        default = LOCAL_LANES if private_ok else (PrivacyLane.CLOUD,)
+        permitted = (PrivacyLane.CLOUD, *LOCAL_LANES) if private_ok else (PrivacyLane.CLOUD,)
     else:
         private_ok = (
             accept_private_option(opts, what) if "accept_private" in opts else default_private

@@ -37,6 +37,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any
 
 from aitopsy.board import suppressions as sup
@@ -66,10 +67,21 @@ _FILL_KEYS = ("tool", "path", "approval")  # descriptive fields other copies may
 _STATUS_KEYS = ("exit_code", "is_error", "truncated", "tool_status")
 
 
+@lru_cache(maxsize=16)
+def _takes_secrets(fn: Any) -> bool:
+    """Whether ``fn`` (the live, possibly monkeypatched ``sanitize``) accepts ``secrets``."""
+    return "secrets" in inspect.signature(fn).parameters
+
+
 def _sanitize_text(value: str, *, hosts: bool = True, secrets: bool = True) -> str:
-    if "secrets" in inspect.signature(sanitize).parameters:
-        return sanitize(value, hosts=hosts, secrets=secrets).text
-    return sanitize(value, hosts=hosts).text
+    fn = sanitize  # looked up per call: a replaced module attribute is honoured
+    try:
+        takes = _takes_secrets(fn)
+    except TypeError:  # an unhashable callable: inspect it directly
+        takes = "secrets" in inspect.signature(fn).parameters
+    if takes:
+        return fn(value, hosts=hosts, secrets=secrets).text
+    return fn(value, hosts=hosts).text
 
 
 def turn_meta_of(

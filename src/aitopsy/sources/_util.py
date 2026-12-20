@@ -160,7 +160,7 @@ def iter_jsonl(
             yield line_no, start, offset, oversized_marker(offset - start), None
             continue
         body = raw.strip()
-        if not body:
+        if not body or not body.strip(b"\x00"):
             continue
         try:
             obj = json.loads(body)

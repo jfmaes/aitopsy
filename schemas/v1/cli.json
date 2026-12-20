@@ -28,7 +28,7 @@
         "verify": { "const": "verify [--level {quick,all}] [--run RUN_ID]  (all = I1-I18)" },
         "sync": { "const": "sync [--run RUN_ID] [--retry]" },
         "schedule": { "const": "schedule {install,uninstall,status} [--cadence {nightly,weekly}] [--flavor {systemd,launchd,windows,cron}]  (writes local files only; host activation is separate)" },
-        "hook": { "const": "hook session-end [--store ID] [--harness ID] [--backend MODE]" },
+        "hook": { "const": "hook session-end [--store ID] [--harness ID] [--backend MODE] | hook mirror [--out DIR] [--machine NAME] [--harness ID] [--push] [--lane {open,private}] [--detach] | hook {install,uninstall} [--target {claude,codex,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--dir DIR] [--commit]" },
         "liveness": { "const": "liveness [--workspace DIR] [--run ID] [--retract-stale]" },
         "interventions": { "const": "interventions {list,evaluate} [--intervention ID]" },
         "mcp": { "const": "mcp serve [--project KEY] [--max-lane {cloud,local_only,private}] [--workspace DIR]" },
@@ -47,8 +47,16 @@
         "pin-runs": { "const": "pin-runs [--run ID]... [--dry-run]" },
         "federate-specs": { "const": "federate-specs [--manifest PATH] [--only DOC_KEY]... [--dry-run] [--purge-missing]" },
         "carry-withdrawals": { "const": "carry-withdrawals --from-state DIR [--commit]  (--commit needs an explicit --state-dir)" },
-        "transcripts": { "const": "transcripts --out DIR [--hide-list FILE] [--root DIR]... [--tz ZONE] [--machine NAME] [--source NAME]... [--isolated {skip,hidden,open}] [--unknown-workspace {skip,hidden,open}] [--tool-paths {skip,hidden,open}] [--detail {prose,full}]" },
-        "transcripts-mcp": { "const": "transcripts-mcp --root DIR [--host HOST] [--port PORT] [--cf-access-config FILE] [--allowed-host HOST]... [--stdio] [--allow-unauthenticated-loopback]" }
+        "transcripts": { "const": "transcripts --out DIR [--hide-list FILE] [--root DIR]... [--tz ZONE] [--machine NAME] [--source NAME]... [--isolated {skip,hidden,open}] [--unknown-workspace {skip,hidden,open}] [--tool-paths {skip,hidden,open}] [--detail {prose,full}] [--explain] [--force]" },
+        "transcripts-mcp": { "const": "transcripts-mcp --root DIR [--host HOST] [--port PORT] [--cf-access-config FILE] [--allowed-host HOST]... [--stdio] [--allow-unauthenticated-loopback]" },
+        "server": { "const": "server [--lane {open,private}] [--root DIR] [--host HOST] [--port PORT] [--token-env ENV] [--cf-access-config FILE] [--allowed-host HOST]... [--allow-unauthenticated-loopback]" },
+        "push": { "const": "push --root DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azure_blob}] [--endpoint URL] [--bucket NAME] [--prefix PREFIX] [--token-env ENV] [--machine NAME] [--withdraw] [--allow-isolated-open] [--dry-run]" },
+        "pull": { "const": "pull --out DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azure_blob}] [--endpoint URL] [--bucket NAME] [--prefix PREFIX] [--token-env ENV] [--machine NAME] [--dry-run]" },
+        "init": { "const": "init [--mirror-dir DIR] [--config-out FILE] [--root DIR]... [--detail {prose,full}] [--force]" },
+        "status": { "const": "status [--out DIR] [--scan] [--root DIR]..." },
+        "find": { "const": "find [QUERY] [--out DIR] [--lane {open,hidden}] [--files | --summary | --days] [--project TEXT] [--harness NAME] [--machine NAME] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--role ROLE] [--tool NAME] [--skill NAME] [--mcp-server NAME] [--model TEXT] [--errors] [--include-delegated] [--limit N] [--offset N]" },
+        "audit-mirror": { "const": "audit-mirror [--out DIR] [--lane {open,hidden}] [--project TEXT] [--harness NAME] [--machine NAME] [--model TEXT] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--include-delegated] [--limit N] [--html FILE]" },
+        "skill": { "const": "skill {show,install} [--target {agents,claude,codex,cursor}] [--dir DIR] [--force]" }
       }
     },
     "command": {
@@ -57,7 +65,8 @@
         null, "next", "answer", "probe", "doctor", "import-export", "plan-run", "run", "work",
         "show", "search", "audit-claims", "review-loss", "lessons", "review-repeats", "review-signals", "report", "bench", "proposals", "apply", "revert", "verify", "sync", "schedule",
         "hook", "liveness", "interventions", "mcp", "replay", "adapter",
-        "suppress", "re-envelope", "pin-runs", "federate-specs", "carry-withdrawals", "transcripts", "transcripts-mcp"
+        "suppress", "re-envelope", "pin-runs", "federate-specs", "carry-withdrawals", "transcripts", "transcripts-mcp",
+        "server", "push", "pull", "init", "status", "find", "audit-mirror", "skill"
       ]
     },
     "success": {

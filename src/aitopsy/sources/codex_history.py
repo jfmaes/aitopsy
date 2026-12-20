@@ -124,11 +124,9 @@ class _Ambiguous(dict):  # type: ignore[type-arg]
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    found: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in found:
-            return _Ambiguous(hidden=True)  # nothing of it is kept, whichever value was meant
-        found[key] = value
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        return _Ambiguous(hidden=True)  # nothing of it is kept, whichever value was meant
     return found
 
 

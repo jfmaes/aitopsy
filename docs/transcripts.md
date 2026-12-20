@@ -33,7 +33,7 @@ tool-path touches (`--tool-paths` / `tool_paths`) from hard workspace exclusions
 | Outcome | Where | When |
 |---|---|---|
 | Not written | nowhere | Its category's policy is `skip` (default for excluded/restricted workspaces, `unknown_workspace`, and `tool_paths`) |
-| Hidden | `DIR/hidden/MACHINE/` | Your own model answered it, you typed `/private`, `[transcripts].hide` or `hide.txt` names it, or its isolation category (`isolated`, `unknown_workspace`, `tool_paths`) is set to `hidden` |
+| Hidden | `DIR/hidden/MACHINE/` | Your own model answered it, you typed `/private`, its workspace has a `.aitopsy-private` file (in every `isolated` mode), `[transcripts].hide` or `hide.txt` names it, or its isolation category (`isolated`, `unknown_workspace`, `tool_paths`) is set to `hidden` |
 | Open | `DIR/open/MACHINE/` | Everything else (plus any isolation category explicitly set to `open` when no hide rule matches), after secrets and identifiers were masked |
 
 `open/` is the folder meant to be synced (`DIR/open` only) or served to a hosted agent.
@@ -60,8 +60,9 @@ session folders the rules cover are never read. With `--isolated hidden` it is k
 conversation that reads differently with and without them (it is new, or it gained a
 message) is isolated too. With `--isolated open`, workspace-less chats (such as web
 exports) and excluded/restricted workspaces are read and eligible for `open/` unless
-matched by `model:`, `/private`, or hide rules — use `--isolated open` only when you intend
-to export those conversations into `open/`.
+matched by `model:`, `/private`, a `.aitopsy-private` file, or hide rules — use
+`--isolated open` only when you intend to export those conversations into `open/` (and
+`aitopsy push --lane open` then needs `--allow-isolated-open`).
 
 To keep excluded/restricted client folders unread (`isolated = "skip"`) while still
 retaining workspace-less web exports and ordinary sessions whose tool calls touched an
@@ -98,6 +99,17 @@ Each of these keeps a conversation in `hidden/`, and the result counts them (`hi
   reply that names no model is hidden unless its effective isolation mode is `open`.
 - **The marker.** A turn you typed with a line that is `/private`, alone or followed by
   words, with or without an attachment. No command of that name has to exist.
+- **A marked project.** An empty `.aitopsy-private` file in a workspace or any folder
+  above it (up to your home folder), or in the main checkout of a git worktree, marks
+  every conversation that ran there. It counts as the marker (`hidden: {"marker": N}`),
+  not as an isolation reason, so it lands in `hidden/` whatever `isolated`,
+  `unknown_workspace` and `tool_paths` say: `skip` does not drop it and `open` does not
+  publish it. It travels to copies, forks and sub-agents like `/private`. An exclusion
+  that also covers the workspace still applies (`skip` keeps it unwritten).
+
+  The fast path records the marker and git state each workspace had when its
+  conversations were placed. Adding or removing a marker makes the next run decide
+  again; if one changes while a run is going, that run writes no fast-path signature.
 - **The hide list.** Patterns in `[transcripts].hide` and `hide.txt` are merged additively
   and matched against the conversation reference, the project key, the session id and
   every workspace.

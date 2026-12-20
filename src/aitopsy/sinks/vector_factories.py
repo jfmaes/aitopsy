@@ -12,7 +12,13 @@ from aitopsy.errors import ConfigError
 from aitopsy.inference.openai_compat import api_key_from_env
 from aitopsy.paths import AppPaths
 from aitopsy.sinks.registry import expand
-from aitopsy.sinks.vector_common import dsn_is_local, require, strict_lanes, uri_is_remote
+from aitopsy.sinks.vector_common import (
+    dsn_is_local,
+    lancedb_remote_is_private,
+    require,
+    strict_lanes,
+    uri_is_remote,
+)
 from aitopsy.sinks.vector_optional import LanceDbSink, PgVectorSink, QdrantHttpSink
 
 
@@ -66,13 +72,37 @@ def build_lancedb_sink(
     opts = dict(sink.options)
     uri = sink.destination or str(paths.state_dir / "sinks" / "lancedb")
     remote = uri_is_remote(uri)
+    raw_so = opts.get("storage_options")
+    storage_options: dict[str, str] = {}
+    if raw_so is not None:
+        if not isinstance(raw_so, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw_so.items()
+        ):
+            raise ConfigError("lancedb options.storage_options must be a string-to-string table")
+        storage_options = dict(raw_so)
+    if remote and config is not None and config.sync.region and uri.startswith("s3://"):
+        storage_options.setdefault("region", config.sync.region)
+    priv_ep = config.sync.private_endpoint if config is not None else None
+    private_remote = (
+        lancedb_remote_is_private(uri, storage_options=storage_options, private_endpoint=priv_ep)
+        if remote
+        else False
+    )
     return LanceDbSink(
         uri if remote else str(expand(uri.removeprefix("file://"))),
         _embedder(config, paths, sink),
         table=str(opts.get("table", "aitopsy_documents")),
         sink_id=str(opts.get("sink_id") or sink.kind),
-        lanes=strict_lanes(not remote, opts, "lancedb", default_private=True),
+        lanes=strict_lanes(
+            not remote,
+            opts,
+            "lancedb",
+            default_private=True,
+            private_remote=private_remote,
+        ),
         privacy=config.privacy if config else None,
+        storage_options=storage_options or None,
+        private_authorized=private_remote,
     )
 
 

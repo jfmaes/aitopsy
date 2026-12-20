@@ -179,6 +179,7 @@ class ClaudeCodeAdapter(BaseAdapter):
         supported_schema_versions=("jsonl-v1",),
     )
     freeze_patterns = ("*.jsonl",)
+    member_kinds = frozenset({"dir"})  # a projects folder: one session per file
 
     # -- fingerprint -----------------------------------------------------------------
     def file_schema(self, path: Path) -> tuple[str | None, bool, tuple[str, ...]]:
@@ -455,16 +456,25 @@ class ClaudeCodeAdapter(BaseAdapter):
             return []
         edges: dict[tuple[str, str], dict[str, Any]] = {}
         for rel, _path in self.files(snapshot):
-            if not rel.endswith(".jsonl"):
-                continue
-            native_id, _project, parent = _session_ref_parts(rel)
-            if parent and parent != native_id:
-                edges.setdefault((native_id, parent), {
-                    "src_native_id": native_id, "dst_native_id": parent,
-                    "kind": "derived_from",
-                    "evidence": {"file": rel, "field": "parent_session_id"},
-                })
+            for edge in self._rel_links(rel):
+                edges.setdefault((edge["src_native_id"], edge["dst_native_id"]), edge)
         return [edges[k] for k in sorted(edges)]
+
+    def member_links(self, snapshot: Snapshot, rel: str) -> list[dict[str, Any]]:
+        """The subagent edge of one session file (project folders are read by member)."""
+        return [] if self._is_history(snapshot) else self._rel_links(rel)
+
+    @staticmethod
+    def _rel_links(rel: str) -> list[dict[str, Any]]:
+        if not rel.endswith(".jsonl"):
+            return []
+        native_id, _project, parent = _session_ref_parts(rel)
+        if not parent or parent == native_id:
+            return []
+        return [{
+            "src_native_id": native_id, "dst_native_id": parent, "kind": "derived_from",
+            "evidence": {"file": rel, "field": "parent_session_id"},
+        }]
 
 
 __all__ = ["ClaudeCodeAdapter"]

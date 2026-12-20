@@ -63,6 +63,7 @@ _PATH_IN_TEXT_RE = re.compile(
 _GITDIR_RE = re.compile(r"^\s*gitdir:\s*(?P<path>.+?)\s*$", re.MULTILINE)
 _REMOTE_URL_RE = re.compile(r"^\s*url\s*=\s*(?P<url>\S+)\s*$", re.MULTILINE)
 _MAX_GIT_FILE = 64 * 1024
+MEMO_CAP = 65_536  # per-matcher verdict memo entries (cleared when full: memory stays bounded)
 
 
 def term_digest(text: str) -> str:
@@ -71,7 +72,10 @@ def term_digest(text: str) -> str:
 
 
 def _fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", str(text)).strip().lower()
+    text = str(text)
+    if text.isascii():  # NFKC leaves ASCII unchanged
+        return text.strip().lower()
+    return unicodedata.normalize("NFKC", text).strip().lower()
 
 
 def tokens(segment: str) -> list[str]:
@@ -125,6 +129,9 @@ class RestrictedMatcher:
     confidential: frozenset[Term] = _FLOOR_CONFIDENTIAL  # prefix-matched content terms
     confidential_exact: frozenset[Term] = frozenset()  # exact grams / segments (config)
     _index: dict[str, dict[int, frozenset[str]]] = field(default_factory=dict, compare=False)
+    # ``(kind, text) -> verdict`` of segment_hit / gram_hit: segments repeat across chats.
+    _memo: dict[tuple[str, str], bool] = field(
+        default_factory=dict, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         self._index.update({
@@ -168,7 +175,20 @@ class RestrictedMatcher:
         digests = self._index[kind].get(len(text))
         return digests is not None and term_digest(text) in digests
 
+    def _remember(self, key: tuple[str, str], verdict: bool) -> bool:
+        if len(self._memo) >= MEMO_CAP:
+            self._memo.clear()
+        self._memo[key] = verdict
+        return verdict
+
     def gram_hit(self, gram: str) -> bool:
+        key = ("g", gram)
+        known = self._memo.get(key)
+        if known is not None:
+            return known
+        return self._remember(key, self._gram_hit(gram))
+
+    def _gram_hit(self, gram: str) -> bool:
         if self._hit("grams", gram):
             return True
         for length, digests in self._index["prefixes"].items():
@@ -179,6 +199,13 @@ class RestrictedMatcher:
     def segment_hit(self, segment: str) -> bool:
         if not (self.segments or self.grams_ or self.prefixes):
             return False
+        key = ("s", segment)
+        known = self._memo.get(key)
+        if known is not None:
+            return known
+        return self._remember(key, self._segment_hit(segment))
+
+    def _segment_hit(self, segment: str) -> bool:
         folded = _fold(segment)
         if not folded:
             return False
@@ -328,6 +355,7 @@ def _cached_matcher(extra: tuple[str, ...]) -> RestrictedMatcher:
 
 __all__ = [
     "MAX_GRAM",
+    "MEMO_CAP",
     "TOOL_PATH_SHARE",
     "RestrictedMatcher",
     "default_matcher",

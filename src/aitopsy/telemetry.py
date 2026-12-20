@@ -19,6 +19,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -1161,76 +1162,127 @@ def extract_conversation_telemetry(
     )
 
 
-def _strict_open_str(value: str | None) -> str | None:
+@lru_cache(maxsize=8192)
+def _cached_strict_open(
+    value: str, hosts: bool = True, secrets: bool = True, disabled: tuple[str, ...] = ()
+) -> str:
+    if disabled:
+        return _DEFAULT_SANITIZE(
+            value, hosts=hosts, secrets=secrets, disabled_rules=disabled
+        ).text
+    return _DEFAULT_SANITIZE(value, hosts=hosts, secrets=secrets).text
+
+
+def _strict_open_str(
+    value: str | None,
+    *,
+    hosts: bool = True,
+    secrets: bool = True,
+    disabled_rules: tuple[str, ...] = (),
+) -> str | None:
     if value is None:
         return None
-    if not value:
-        return ""
-    cleaned = sanitize(value, hosts=True, secrets=True).text
-    if residual_findings(cleaned, hosts=True, secrets=True):
-        raise PolicyBlockedError(
-            "residual sensitive pattern remained in open telemetry field",
-            details={"rule": "telemetry.open_residual"},
+    if not value or (not hosts and not secrets):
+        return value
+    if sanitize is _DEFAULT_SANITIZE and len(value) <= 256:
+        return _cached_strict_open(value, hosts, secrets, disabled_rules)
+    if disabled_rules:
+        san = sanitize(value, hosts=hosts, secrets=secrets, disabled_rules=disabled_rules)
+    else:
+        san = sanitize(value, hosts=hosts, secrets=secrets)
+    cleaned = san.text
+    # Default ``sanitize()`` only returns after its own zero-finding convergence pass, so a
+    # second ``residual_findings()`` scan is only needed for custom/monkeypatched sanitizers.
+    if sanitize is not _DEFAULT_SANITIZE:
+        rem = (
+            residual_findings(cleaned, hosts=hosts, secrets=secrets, disabled_rules=disabled_rules)
+            if disabled_rules
+            else residual_findings(cleaned, hosts=hosts, secrets=secrets)
         )
+        if rem:
+            raise PolicyBlockedError(
+                "residual sensitive pattern remained in open telemetry field",
+                details={"rule": "telemetry.open_residual"},
+            )
     return cleaned
 
 
-def _strict_open_req(value: str) -> str:
-    res = _strict_open_str(value)
+def _strict_open_req(
+    value: str,
+    *,
+    hosts: bool = True,
+    secrets: bool = True,
+    disabled_rules: tuple[str, ...] = (),
+) -> str:
+    res = _strict_open_str(value, hosts=hosts, secrets=secrets, disabled_rules=disabled_rules)
     return res if res is not None else ""
 
 
-def _strict_open_body(value: str, *, pre_sanitized: bool) -> str:
-    if not value:
-        return ""
+def _strict_open_body(
+    value: str,
+    *,
+    pre_sanitized: bool,
+    hosts: bool = True,
+    secrets: bool = True,
+    disabled_rules: tuple[str, ...] = (),
+) -> str:
+    if not value or (not hosts and not secrets):
+        return value
     if (
         pre_sanitized
         and sanitize is _DEFAULT_SANITIZE
-        and not residual_findings(value, hosts=True, secrets=True)
+        and not disabled_rules
+        and not residual_findings(value, hosts=hosts, secrets=secrets)
     ):
         return value
-    return _strict_open_req(value)
+    return _strict_open_req(value, hosts=hosts, secrets=secrets, disabled_rules=disabled_rules)
 
 
 def sanitize_telemetry_for_open(
-    item: ConversationTelemetry, *, text_pre_sanitized: bool = False
+    item: ConversationTelemetry,
+    *,
+    text_pre_sanitized: bool = False,
+    hosts: bool = True,
+    secrets: bool = True,
+    disabled_rules: tuple[str, ...] = (),
 ) -> ConversationTelemetry:
-    """Enforce ``hosts=True, secrets=True`` + zero residual findings on every ``open/`` field."""
+    """Enforce open-lane sanitization + zero residual findings on every ``open/`` field."""
+    kw = {"hosts": hosts, "secrets": secrets, "disabled_rules": disabled_rules}
     clean_events: list[TelemetryEvent] = []
     for ev in item.events:
         clean_events.append(
             replace(
                 ev,
-                model=_strict_open_str(ev.model),
-                invocation_kind=_strict_open_str(ev.invocation_kind),
-                tool_name=_strict_open_str(ev.tool_name),
-                mcp_server=_strict_open_str(ev.mcp_server),
-                skill_name=_strict_open_str(ev.skill_name),
-                plugin_name=_strict_open_str(ev.plugin_name),
-                subagent_target=_strict_open_str(ev.subagent_target),
-                tool_call_id=_strict_open_str(ev.tool_call_id),
-                command=_strict_open_str(ev.command),
-                target_path=_strict_open_str(ev.target_path),
-                tool_status=_strict_open_str(ev.tool_status),
-                err_sig=_strict_open_str(ev.err_sig),
-                text=_strict_open_body(ev.text, pre_sanitized=text_pre_sanitized),
+                model=_strict_open_str(ev.model, **kw),
+                invocation_kind=_strict_open_str(ev.invocation_kind, **kw),
+                tool_name=_strict_open_str(ev.tool_name, **kw),
+                mcp_server=_strict_open_str(ev.mcp_server, **kw),
+                skill_name=_strict_open_str(ev.skill_name, **kw),
+                plugin_name=_strict_open_str(ev.plugin_name, **kw),
+                subagent_target=_strict_open_str(ev.subagent_target, **kw),
+                tool_call_id=_strict_open_str(ev.tool_call_id, **kw),
+                command=_strict_open_str(ev.command, **kw),
+                target_path=_strict_open_str(ev.target_path, **kw),
+                tool_status=_strict_open_str(ev.tool_status, **kw),
+                err_sig=_strict_open_str(ev.err_sig, **kw),
+                text=_strict_open_body(ev.text, pre_sanitized=text_pre_sanitized, **kw),
             )
         )
     return replace(
         item,
-        conv_id=_strict_open_req(item.conv_id),
-        rel_path=_strict_open_req(item.rel_path),
-        title=_strict_open_req(item.title),
-        harness=_strict_open_req(item.harness),
-        project=_strict_open_req(item.project),
-        workspace=_strict_open_req(item.workspace),
-        machine=_strict_open_req(item.machine),
-        models=tuple(_strict_open_req(v) for v in item.models if v),
-        skills=tuple(_strict_open_req(v) for v in item.skills if v),
-        mcp_servers=tuple(_strict_open_req(v) for v in item.mcp_servers if v),
-        plugins=tuple(_strict_open_req(v) for v in item.plugins if v),
-        tools=tuple(_strict_open_req(v) for v in item.tools if v),
-        subagents=tuple(_strict_open_req(v) for v in item.subagents if v),
+        conv_id=_strict_open_req(item.conv_id, **kw),
+        rel_path=_strict_open_req(item.rel_path, **kw),
+        title=_strict_open_req(item.title, **kw),
+        harness=_strict_open_req(item.harness, **kw),
+        project=_strict_open_req(item.project, **kw),
+        workspace=_strict_open_req(item.workspace, **kw),
+        machine=_strict_open_req(item.machine, **kw),
+        models=tuple(_strict_open_req(v, **kw) for v in item.models if v),
+        skills=tuple(_strict_open_req(v, **kw) for v in item.skills if v),
+        mcp_servers=tuple(_strict_open_req(v, **kw) for v in item.mcp_servers if v),
+        plugins=tuple(_strict_open_req(v, **kw) for v in item.plugins if v),
+        tools=tuple(_strict_open_req(v, **kw) for v in item.tools if v),
+        subagents=tuple(_strict_open_req(v, **kw) for v in item.subagents if v),
         events=tuple(clean_events),
     )
 
@@ -1398,6 +1450,35 @@ def _item_digest(item: ConversationTelemetry) -> str:
     return h.hexdigest()
 
 
+def compute_generation_digest_from_digests(
+    *,
+    lane: str,
+    machine: str,
+    detail: str,
+    zone_name: str,
+    md_digests: Mapping[str, bytes],
+    item_digests: Mapping[str, str],
+) -> tuple[str, str]:
+    """Streaming-friendly equivalent of :func:`compute_generation_digest`.
+
+    Takes ``md_digests`` (``rel -> sha256_bytes``) and ``item_digests``
+    (``conv_id -> _item_digest(item)``) so callers never hold full texts or
+    telemetry objects in memory.
+    """
+    md_h = hashlib.sha256()
+    for rel, digest_bytes in sorted(md_digests.items()):
+        md_h.update(rel.encode("utf-8") + b"\x00")
+        md_h.update(digest_bytes + b"\n")
+    md_digest = md_h.hexdigest()
+
+    gen_h = hashlib.sha256()
+    meta = (TELEMETRY_SCHEMA_VERSION, lane, machine, detail, zone_name, FTS5_AVAILABLE, md_digest)
+    gen_h.update(json.dumps(meta, separators=(",", ":")).encode("utf-8") + b"\n")
+    for conv_id, idig in sorted(item_digests.items()):
+        gen_h.update(conv_id.encode("utf-8") + b":" + idig.encode("utf-8") + b"\n")
+    return gen_h.hexdigest(), md_digest
+
+
 def compute_generation_digest(
     *,
     lane: str,
@@ -1408,20 +1489,17 @@ def compute_generation_digest(
     items: Sequence[ConversationTelemetry],
 ) -> tuple[str, str]:
     """Return ``(generation_digest, markdown_digest)`` deterministically (no wall clock)."""
-    md_h = hashlib.sha256()
-    for rel, text in sorted(wanted_md.items()):
-        md_h.update(rel.encode("utf-8") + b"\x00")
-        md_h.update(hashlib.sha256(text.encode("utf-8")).digest() + b"\n")
-    md_digest = md_h.hexdigest()
-
-    gen_h = hashlib.sha256()
-    meta = (TELEMETRY_SCHEMA_VERSION, lane, machine, detail, zone_name, FTS5_AVAILABLE, md_digest)
-    gen_h.update(json.dumps(meta, separators=(",", ":")).encode("utf-8") + b"\n")
-    for item in sorted(items, key=lambda c: c.conv_id):
-        gen_h.update(
-            item.conv_id.encode("utf-8") + b":" + _item_digest(item).encode("utf-8") + b"\n"
-        )
-    return gen_h.hexdigest(), md_digest
+    return compute_generation_digest_from_digests(
+        lane=lane,
+        machine=machine,
+        detail=detail,
+        zone_name=zone_name,
+        md_digests={
+            rel: hashlib.sha256(text.encode("utf-8")).digest()
+            for rel, text in wanted_md.items()
+        },
+        item_digests={item.conv_id: _item_digest(item) for item in items},
+    )
 
 
 def _remove_telemetry_artifacts(lane_root: Path) -> int:
@@ -1544,17 +1622,17 @@ def _db_tuple_str(raw_json: Any) -> tuple[str, ...]:
     return tuple(parsed)
 
 
-def frozen_open_db_is_safe(
+def frozen_open_db_is_safe_from_digests(
     open_root: Path,
     *,
     machine: str,
     detail: str,
     zone_name: str,
-    wanted_md: Mapping[str, str],
-    items: Sequence[ConversationTelemetry],
+    md_digests: Mapping[str, bytes],
+    item_digests: Mapping[str, tuple[str, str]],
 ) -> bool:
-    """True when a frozen run's ``open/<MACHINE>/telemetry.sqlite`` holds zero stale rows."""
-    if not items or not wanted_md or not open_root.is_dir():
+    """Streaming-friendly :func:`frozen_open_db_is_safe` using 32-byte SHA-256 digests."""
+    if not item_digests or not md_digests or not open_root.is_dir():
         return False
     conn, _has_fts, reason = _open_validated_machine_db(open_root.parent, open_root)
     if conn is None or reason is not None:
@@ -1566,16 +1644,18 @@ def frozen_open_db_is_safe(
         db_convs = conn.execute("SELECT * FROM conversations").fetchall()
         if not db_convs:
             return False
-        by_id = {it.conv_id: it for it in items}
         for row in db_convs:
             cid = str(row["conv_id"])
             rel = str(row["rel_path"])
-            cur = by_id.get(cid)
-            if cur is None or cur.rel_path != rel or rel not in wanted_md:
+            cur = item_digests.get(cid)
+            if cur is None or cur[0] != rel or rel not in md_digests:
                 return False
             md_path = open_root / rel
             try:
-                if not md_path.is_file() or md_path.read_bytes() != wanted_md[rel].encode("utf-8"):
+                if (
+                    not md_path.is_file()
+                    or hashlib.sha256(md_path.read_bytes()).digest() != md_digests[rel]
+                ):
                     return False
             except OSError:
                 return False
@@ -1647,13 +1727,286 @@ def frozen_open_db_is_safe(
                 cache_read_tokens=row["cache_read_tokens"],
                 events=db_events,
             )
-            if _item_digest(db_item) != _item_digest(cur):
+            if _item_digest(db_item) != cur[1]:
                 return False
         return True
     except (sqlite3.Error, ValueError, TypeError):
         return False
     finally:
         conn.close()
+
+
+def frozen_open_db_is_safe(
+    open_root: Path,
+    *,
+    machine: str,
+    detail: str,
+    zone_name: str,
+    wanted_md: Mapping[str, str],
+    items: Sequence[ConversationTelemetry],
+) -> bool:
+    """True when a frozen run's ``open/<MACHINE>/telemetry.sqlite`` holds zero stale rows."""
+    return frozen_open_db_is_safe_from_digests(
+        open_root,
+        machine=machine,
+        detail=detail,
+        zone_name=zone_name,
+        md_digests={
+            rel: hashlib.sha256(text.encode("utf-8")).digest()
+            for rel, text in wanted_md.items()
+        },
+        item_digests={it.conv_id: (it.rel_path, _item_digest(it)) for it in items},
+    )
+
+
+class StreamingTelemetryWriter:
+    """Stream conversations & events directly into a staging SQLite DB (O(1) RAM per conv)."""
+
+    def __init__(
+        self,
+        stage_db_path: Path,
+        *,
+        lane: str,
+        machine: str,
+        detail: str,
+        zone_name: str,
+        build_fts: bool = True,
+    ) -> None:
+        self.stage_db_path = stage_db_path
+        self.lane = lane
+        self.machine = machine
+        self.detail = detail
+        self.zone_name = zone_name
+        self.build_fts = build_fts
+        self.item_digests: dict[str, str] = {}
+        self.rel_by_id: dict[str, str] = {}
+        self.conversations_count = 0
+        self.events_count = 0
+        self._conn: sqlite3.Connection | None = None
+        self._closed = False
+
+    def _ensure_open(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        self.stage_db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.stage_db_path.exists():
+            self.stage_db_path.unlink()
+        conn = sqlite3.connect(str(self.stage_db_path), isolation_level=None)
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute("PRAGMA locking_mode = NORMAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute(f"PRAGMA application_id = {TELEMETRY_APP_ID}")
+        conn.execute(f"PRAGMA user_version = {TELEMETRY_SCHEMA_VERSION}")
+        conn.executescript(_SCHEMA_SQL)
+        if self.build_fts and FTS5_AVAILABLE:
+            conn.execute(
+                "CREATE VIRTUAL TABLE events_fts USING fts5("
+                "text, content='events', content_rowid='rowid', tokenize='unicode61')"
+            )
+        conn.execute("BEGIN")
+        self._conn = conn
+        return conn
+
+    def add(self, c: ConversationTelemetry) -> None:
+        """Stream one conversation and all its events to SQLite, keeping only its digest."""
+        conn = self._ensure_open()
+        self.item_digests[c.conv_id] = _item_digest(c)
+        self.rel_by_id[c.conv_id] = c.rel_path
+        self.conversations_count += 1
+        conn.execute(
+            "INSERT INTO conversations VALUES ("
+            "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                c.conv_id,
+                c.rel_path,
+                c.title,
+                c.harness,
+                c.project,
+                c.workspace,
+                c.machine,
+                1 if c.delegated else 0,
+                c.first_ts_utc,
+                c.last_ts_utc,
+                c.first_day,
+                c.last_day,
+                json.dumps(c.models, ensure_ascii=False),
+                json.dumps(c.skills, ensure_ascii=False),
+                json.dumps(c.mcp_servers, ensure_ascii=False),
+                json.dumps(c.plugins, ensure_ascii=False),
+                json.dumps(c.tools, ensure_ascii=False),
+                json.dumps(c.subagents, ensure_ascii=False),
+                c.user_turns,
+                c.assistant_turns,
+                c.reasoning_turns,
+                c.reasoning_chars,
+                c.tool_calls,
+                c.tool_errors,
+                c.input_tokens,
+                c.output_tokens,
+                c.reasoning_tokens,
+                c.cache_read_tokens,
+            ),
+        )
+        if c.events:
+            self.events_count += len(c.events)
+            conn.executemany(
+                "INSERT INTO events ("
+                "conv_id, rel_path, turn_index, ts_utc, local_day, local_ts, "
+                "event_role, author_kind, message_kind, model, model_observed, "
+                "invocation_kind, tool_name, mcp_server, skill_name, plugin_name, "
+                "subagent_target, tool_call_id, command, target_path, exit_code, "
+                "is_error, tool_status, err_sig, char_len, input_tokens, "
+                "output_tokens, reasoning_tokens, cache_read_tokens, text"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (
+                        c.conv_id,
+                        c.rel_path,
+                        ev.turn_index,
+                        ev.ts_utc,
+                        ev.local_day,
+                        ev.local_ts,
+                        ev.event_role,
+                        ev.author_kind,
+                        ev.message_kind,
+                        ev.model,
+                        1 if ev.model_observed else 0,
+                        ev.invocation_kind,
+                        ev.tool_name,
+                        ev.mcp_server,
+                        ev.skill_name,
+                        ev.plugin_name,
+                        ev.subagent_target,
+                        ev.tool_call_id,
+                        ev.command,
+                        ev.target_path,
+                        ev.exit_code,
+                        None if ev.is_error is None else (1 if ev.is_error else 0),
+                        ev.tool_status,
+                        ev.err_sig,
+                        ev.char_len,
+                        ev.input_tokens,
+                        ev.output_tokens,
+                        ev.reasoning_tokens,
+                        ev.cache_read_tokens,
+                        ev.text,
+                    )
+                    for ev in c.events
+                ],
+            )
+
+    def digest_pairs(self) -> dict[str, tuple[str, str]]:
+        return {cid: (self.rel_by_id[cid], dig) for cid, dig in self.item_digests.items()}
+
+    def merge_shard(
+        self,
+        shard_path: Path,
+        item_digests: Mapping[str, str],
+        rel_by_id: Mapping[str, str],
+        conversations_count: int,
+        events_count: int,
+    ) -> None:
+        """Merge a completed worker shard SQLite DB into this writer via ``ATTACH``."""
+        if conversations_count <= 0 or not shard_path.is_file():
+            return
+        conn = self._ensure_open()
+        conn.execute("COMMIT")
+        conn.execute("ATTACH DATABASE ? AS shard", (str(shard_path),))
+        try:
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO conversations SELECT * FROM shard.conversations")
+            conn.execute(
+                "INSERT INTO events ("
+                "conv_id, rel_path, turn_index, ts_utc, local_day, local_ts, "
+                "event_role, author_kind, message_kind, model, model_observed, "
+                "invocation_kind, tool_name, mcp_server, skill_name, plugin_name, "
+                "subagent_target, tool_call_id, command, target_path, exit_code, "
+                "is_error, tool_status, err_sig, char_len, input_tokens, "
+                "output_tokens, reasoning_tokens, cache_read_tokens, text"
+                ") SELECT "
+                "conv_id, rel_path, turn_index, ts_utc, local_day, local_ts, "
+                "event_role, author_kind, message_kind, model, model_observed, "
+                "invocation_kind, tool_name, mcp_server, skill_name, plugin_name, "
+                "subagent_target, tool_call_id, command, target_path, exit_code, "
+                "is_error, tool_status, err_sig, char_len, input_tokens, "
+                "output_tokens, reasoning_tokens, cache_read_tokens, text "
+                "FROM shard.events"
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.execute("DETACH DATABASE shard")
+            conn.execute("BEGIN")
+        self.item_digests.update(item_digests)
+        self.rel_by_id.update(rel_by_id)
+        self.conversations_count += conversations_count
+        self.events_count += events_count
+
+    def finalize_shard(self) -> tuple[Path, dict[str, str], dict[str, str], int, int] | None:
+        """Commit & close a worker shard (skips FTS5 rebuild & SHA-256 until parent merges)."""
+        if self._closed or self._conn is None or self.conversations_count == 0:
+            self.abort()
+            return None
+        conn = self._conn
+        self._conn = None
+        self._closed = True
+        try:
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+        return (
+            self.stage_db_path,
+            self.item_digests,
+            self.rel_by_id,
+            self.conversations_count,
+            self.events_count,
+        )
+
+    def finalize(self, generation: str) -> tuple[Path, str, int] | None:
+        """Write meta, rebuild FTS5, commit, close, and return ``(path, sha256, events)``."""
+        if self._closed or self._conn is None or self.conversations_count == 0:
+            self.abort()
+            return None
+        conn = self._conn
+        try:
+            conn.executemany(
+                "INSERT INTO meta(key, value) VALUES (?, ?)",
+                [
+                    ("schema_version", str(TELEMETRY_SCHEMA_VERSION)),
+                    ("lane", self.lane),
+                    ("machine", self.machine),
+                    ("detail", self.detail),
+                    ("time_zone", self.zone_name),
+                    ("generation", generation),
+                    ("fts5", "1" if FTS5_AVAILABLE else "0"),
+                ],
+            )
+            if FTS5_AVAILABLE:
+                conn.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')")
+                conn.execute(
+                    "INSERT INTO events_fts(events_fts, rank) VALUES('integrity-check', 1)"
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
+            self.abort()
+            raise
+        finally:
+            conn.close()
+            self._conn = None
+            self._closed = True
+        return self.stage_db_path, _sha256_file(self.stage_db_path), self.events_count
+
+    def abort(self) -> None:
+        if self._conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.execute("ROLLBACK")
+            with contextlib.suppress(sqlite3.Error):
+                self._conn.close()
+            self._conn = None
+        self._closed = True
+        with contextlib.suppress(OSError):
+            self.stage_db_path.unlink(missing_ok=True)
 
 
 def invalidate_lane_telemetry(lane_root: Path) -> int:
@@ -1819,7 +2172,24 @@ def publish_staged_telemetry(
     db_path = lane_root / TELEMETRY_DB_NAME
     with contextlib.suppress(OSError):
         manifest_path.unlink(missing_ok=True)
-    os.replace(stage_db_path, db_path)
+    try:
+        os.replace(stage_db_path, db_path)
+    except OSError as exc:
+        import errno
+        import shutil
+
+        if exc.errno != errno.EXDEV:
+            raise
+        part_db = db_path.with_name(db_path.name + ".part")
+        try:
+            shutil.copyfile(stage_db_path, part_db)
+            os.replace(part_db, db_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                part_db.unlink(missing_ok=True)
+            raise
+        with contextlib.suppress(OSError):
+            stage_db_path.unlink(missing_ok=True)
     manifest_data = (
         json.dumps(
             {
@@ -1949,12 +2319,19 @@ def validate_day_arg(value: str | None, name: str) -> str | None:
 
 
 def _open_validated_machine_db(
-    root: Path, machine_dir: Path
+    root: Path,
+    machine_dir: Path,
+    *,
+    expected_lane: str = "open",
+    machine_name: str | None = None,
+    deadline: float | None = None,
 ) -> tuple[sqlite3.Connection | None, bool, str | None]:
-    """Return ``(conn, has_fts, skip_reason)`` for one ``<open_root>/<MACHINE>`` folder."""
-    mach = machine_dir.name
+    """Return ``(conn, has_fts, skip_reason)`` for one machine folder (or generation dir)."""
+    mach = machine_name if machine_name is not None else machine_dir.name
     if not _SAFE_MACHINE_RE.match(mach) or mach.isdigit() or _DASHED_IPV4_RE.fullmatch(mach):
         return None, False, f"{mach}: invalid machine folder name"
+    if expected_lane not in ("open", "hidden"):
+        return None, False, f"{mach}: unsupported expected lane"
     try:
         if machine_dir.is_symlink():
             return None, False, f"{mach}: symlinked machine folder refused"
@@ -1992,7 +2369,7 @@ def _open_validated_machine_db(
     if (
         not isinstance(manifest, dict)
         or manifest.get("schema_version") != TELEMETRY_SCHEMA_VERSION
-        or manifest.get("lane") != "open"
+        or manifest.get("lane") != expected_lane
         or manifest.get("machine") != mach
     ):
         return None, False, f"{mach}: manifest metadata mismatch"
@@ -2010,7 +2387,29 @@ def _open_validated_machine_db(
     if actual_sha != expected_sha:
         return None, False, f"{mach}: generation digest mismatch (sync in progress)"
 
-    return _connect_hardened(db_path, mach, expected_generation=manifest_gen)
+    if deadline is not None and time.monotonic() >= deadline:
+        return None, False, f"{mach}: request time budget exceeded"
+    return _connect_hardened(
+        db_path,
+        mach,
+        expected_generation=manifest_gen,
+        expected_lane=expected_lane,
+        deadline=deadline,
+    )
+
+
+def _set_query_deadline(
+    conn: sqlite3.Connection, timeout_s: float, *, outer_deadline: float | None = None
+) -> bool:
+    """Attach a bounded SQLite progress deadline. Returns False if already expired."""
+    now = time.monotonic()
+    deadline = now + timeout_s
+    if outer_deadline is not None:
+        deadline = min(deadline, outer_deadline)
+    if deadline <= now:
+        return False
+    conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
+    return True
 
 
 def _connect_hardened(
@@ -2018,7 +2417,11 @@ def _connect_hardened(
     mach: str,
     *,
     expected_generation: str,
+    expected_lane: str = "open",
+    deadline: float | None = None,
 ) -> tuple[sqlite3.Connection | None, bool, str | None]:
+    if deadline is not None and time.monotonic() >= deadline:
+        return None, False, f"{mach}: request time budget exceeded"
     uri = f"{db_path.as_uri()}?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -2031,8 +2434,9 @@ def _connect_hardened(
         if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_ATTACHED"):
             with contextlib.suppress(sqlite3.Error):
                 conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
-        deadline = time.monotonic() + 3.0
-        conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10_000)
+        if not _set_query_deadline(conn, 15.0, outer_deadline=deadline):
+            conn.close()
+            return None, False, f"{mach}: request time budget exceeded"
         conn.execute("PRAGMA trusted_schema = OFF")
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 2000")
@@ -2062,7 +2466,7 @@ def _connect_hardened(
             return None, False, f"{mach}: unexpected telemetry column layout"
         meta_rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
         if (
-            meta_rows.get("lane") != "open"
+            meta_rows.get("lane") != expected_lane
             or meta_rows.get("machine") != mach
             or meta_rows.get("generation") != expected_generation
         ):
@@ -2109,13 +2513,41 @@ def _connect_hardened(
 
 
 def _iter_machine_dbs(
-    root: Path, machine_filter: str | None
+    root: Path,
+    machine_filter: str | None,
+    *,
+    expected_lane: str = "open",
+    machine_dirs: dict[str, Path] | None = None,
+    deadline: float | None = None,
 ) -> tuple[list[tuple[str, sqlite3.Connection, bool]], list[str]]:
     if not root.is_dir():
         return [], []
     opened: list[tuple[str, sqlite3.Connection, bool]] = []
     skipped: list[str] = []
     want = machine_filter.strip().lower() if machine_filter and machine_filter.strip() else None
+    if machine_dirs is not None:
+        for mach, entry in sorted(machine_dirs.items(), key=lambda kv: kv[0].lower()):
+            if want and mach.lower() != want:
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                skipped.append(f"{mach}: request time budget exceeded")
+                continue
+            try:
+                is_dir = entry.is_dir() and not entry.is_symlink()
+            except OSError:
+                skipped.append(f"{mach}: stat failed")
+                continue
+            if not is_dir:
+                skipped.append(f"{mach}: committed generation directory missing")
+                continue
+            conn, has_fts, reason = _open_validated_machine_db(
+                root, entry, expected_lane=expected_lane, machine_name=mach, deadline=deadline
+            )
+            if reason:
+                skipped.append(reason)
+            elif conn is not None:
+                opened.append((mach, conn, has_fts))
+        return opened, skipped
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
     except OSError:
@@ -2134,12 +2566,68 @@ def _iter_machine_dbs(
             continue
         if want and entry.name.lower() != want:
             continue
-        conn, has_fts, reason = _open_validated_machine_db(root, entry)
+        if deadline is not None and time.monotonic() >= deadline:
+            skipped.append(f"{entry.name}: request time budget exceeded")
+            continue
+        conn, has_fts, reason = _open_validated_machine_db(
+            root, entry, expected_lane=expected_lane, deadline=deadline
+        )
         if reason:
             skipped.append(reason)
         elif conn is not None:
             opened.append((entry.name, conn, has_fts))
     return opened, skipped
+
+
+def compute_markdown_digest(machine_dir: Path) -> str:
+    """Recompute the deterministic ``markdown_digest`` over all ``*.md`` in ``machine_dir``."""
+    md_h = hashlib.sha256()
+    entries: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(machine_dir, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and not (base / d).is_symlink()
+        )
+        for name in sorted(filenames):
+            if not name.lower().endswith(".md"):
+                continue
+            p = base / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = p.relative_to(machine_dir).as_posix()
+            entries.append((rel, p))
+    for rel, p in sorted(entries, key=lambda kv: kv[0]):
+        md_h.update(rel.encode("utf-8") + b"\x00")
+        md_h.update(hashlib.sha256(p.read_bytes()).digest() + b"\n")
+    return md_h.hexdigest()
+
+
+def validate_machine_telemetry_dir(
+    root: Path,
+    machine_dir: Path,
+    *,
+    expected_lane: str = "open",
+    machine_name: str | None = None,
+    verify_markdown_digest: bool = False,
+) -> tuple[bool, str | None]:
+    """Run full hardened SQLite + manifest validation on a machine/generation dir."""
+    conn, _has_fts, reason = _open_validated_machine_db(
+        root, machine_dir, expected_lane=expected_lane, machine_name=machine_name
+    )
+    if conn is not None:
+        conn.close()
+        if verify_markdown_digest:
+            mp = machine_dir / TELEMETRY_MANIFEST_NAME
+            try:
+                manifest = json.loads(mp.read_text(encoding="utf-8"))
+                expected_md = manifest.get("markdown_digest")
+                actual_md = compute_markdown_digest(machine_dir)
+            except (OSError, ValueError):
+                return False, "failed verifying markdown_digest"
+            if not isinstance(expected_md, str) or actual_md != expected_md:
+                return False, "markdown_digest mismatch (tampered or extra .md files)"
+        return True, None
+    return False, reason or "telemetry.sqlite or .telemetry.manifest.json missing"
 
 
 _STRICT_INT_EVENT_KEYS = frozenset(
@@ -2179,6 +2667,9 @@ def query_telemetry_events(
     offset: int = 0,
     max_chars_per_event: int = 800,
     max_payload_bytes: int = 220_000,
+    expected_lane: str = "open",
+    machine_dirs: dict[str, Path] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Query event-level telemetry across all verified machine databases under ``root``."""
     d_from = validate_day_arg(date_from, "date_from")
@@ -2192,7 +2683,9 @@ def query_telemetry_events(
     fts_expr = fts_phrase_query(query) if (query is not None and query.strip()) else None
     raw_terms = [t.lower() for t in (query or "").split() if t] if fts_expr else []
 
-    opened, skipped = _iter_machine_dbs(root, machine)
+    opened, skipped = _iter_machine_dbs(
+        root, machine, expected_lane=expected_lane, machine_dirs=machine_dirs, deadline=deadline
+    )
     all_hits: list[dict[str, Any]] = []
     queried_machines: list[str] = []
     total_matching = 0
@@ -2200,6 +2693,9 @@ def query_telemetry_events(
 
     try:
         for mach, conn, has_fts in opened:
+            if not _set_query_deadline(conn, 15.0, outer_deadline=deadline):
+                skipped.append(f"{mach}: request time budget exceeded")
+                continue
             where: list[str] = ["1=1"]
             params: list[Any] = []
             join_fts = ""
@@ -2386,6 +2882,9 @@ def summarize_telemetry_root(
     model: str | None = None,
     include_delegated: bool = False,
     top_k: int = 15,
+    expected_lane: str = "open",
+    machine_dirs: dict[str, Path] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Aggregate telemetry facet counts across all verified machine DBs (aggregate-before-top-K)."""
     d_from = validate_day_arg(date_from, "date_from")
@@ -2393,7 +2892,9 @@ def summarize_telemetry_root(
     if d_from and d_to and d_from > d_to:
         raise UsageError("date_from must not be after date_to")
 
-    opened, skipped = _iter_machine_dbs(root, machine)
+    opened, skipped = _iter_machine_dbs(
+        root, machine, expected_lane=expected_lane, machine_dirs=machine_dirs, deadline=deadline
+    )
     queried_machines: list[str] = []
     by_role: Counter[str] = Counter()
     by_harness: Counter[str] = Counter()
@@ -2408,7 +2909,7 @@ def summarize_telemetry_root(
     tool_errors: Counter[str] = Counter()
     daily: dict[str, Counter[str]] = {}
 
-    distinct_convs: set[tuple[str, str]] = set()
+    total_convs = 0
     total_events = 0
     reasoning_chars = 0
     tok_totals: Counter[str] = Counter()
@@ -2416,6 +2917,9 @@ def summarize_telemetry_root(
 
     try:
         for mach, conn, _has_fts in opened:
+            if not _set_query_deadline(conn, 15.0, outer_deadline=deadline):
+                skipped.append(f"{mach}: request time budget exceeded")
+                continue
             where: list[str] = ["1=1"]
             params: list[Any] = []
             if not include_delegated:
@@ -2436,6 +2940,10 @@ def summarize_telemetry_root(
                 where.append("INSTR(LOWER(COALESCE(e.model, '')), ?) > 0")
                 params.append(model.strip().lower())
             where_sql = " AND ".join(where)
+            from_where = (
+                f"FROM events e JOIN conversations c ON c.conv_id = e.conv_id "
+                f"WHERE {where_sql}"
+            )
 
             m_by_role: Counter[str] = Counter()
             m_by_harness: Counter[str] = Counter()
@@ -2449,98 +2957,185 @@ def summarize_telemetry_root(
             m_tools: Counter[str] = Counter()
             m_tool_errors: Counter[str] = Counter()
             m_daily: dict[str, Counter[str]] = {}
-            m_convs: set[tuple[str, str]] = set()
-            m_events = 0
-            m_rchars = 0
             m_tok_totals: Counter[str] = Counter()
-            m_tok_events = 0
 
             try:
-                cursor = conn.execute(
-                    f"SELECT e.turn_index, e.conv_id, c.harness, e.local_day, e.event_role, "
-                    f"e.model, e.invocation_kind, e.tool_name, e.mcp_server, e.skill_name, "
-                    f"e.plugin_name, e.subagent_target, e.is_error, e.exit_code, "
-                    f"e.tool_status, e.err_sig, e.char_len, e.input_tokens, "
-                    f"e.output_tokens, e.reasoning_tokens, e.cache_read_tokens "
-                    f"FROM events e JOIN conversations c ON c.conv_id = e.conv_id "
-                    f"WHERE {where_sql}",
-                    params,
-                )
-                for r in cursor:
-                    _strict_sql_int(r["turn_index"])
-                    ch_len = _strict_sql_int(r["char_len"]) or 0
-                    is_err_val = _strict_sql_int(r["is_error"], allow_none=True)
-                    exit_val = _strict_sql_int(r["exit_code"], allow_none=True)
-
-                    m_events += 1
-                    m_convs.add((mach, str(r["conv_id"])))
-                    role = str(r["event_role"])
-                    harn = str(r["harness"] or "unknown")
-                    m_by_role[role] += 1
-                    m_by_harness[harn] += 1
-                    if role == "reasoning":
-                        m_rchars += ch_len
-                    if r["model"] and role in ("assistant", "reasoning", "tool_call"):
-                        m_by_model[str(r["model"])] += 1
-
-                    # Count invocations strictly once (on calls / user / hook triggers, not results)
-                    if role != "tool_result":
-                        if r["invocation_kind"]:
-                            m_by_invocation[str(r["invocation_kind"])] += 1
-                        if r["skill_name"]:
-                            m_skills[str(r["skill_name"])] += 1
-                        if r["mcp_server"]:
-                            srv = str(r["mcp_server"])
-                            m_mcp_servers[srv] += 1
-                            if r["tool_name"]:
-                                m_mcp_tools[f"{srv}:{r['tool_name']}"] += 1
-                        if r["plugin_name"]:
-                            m_plugins[str(r["plugin_name"])] += 1
-                        if r["subagent_target"]:
-                            m_subagents[str(r["subagent_target"])] += 1
-                        if role == "tool_call" and r["tool_name"]:
-                            label = (
-                                f"{r['mcp_server']}:{r['tool_name']}"
-                                if r["mcp_server"]
-                                else str(r["tool_name"])
-                            )
-                            m_tools[label] += 1
-                    else:
-                        failed = bool(
-                            is_err_val == 1
-                            or (exit_val is not None and exit_val != 0)
-                            or r["err_sig"]
-                            or r["tool_status"] in ("failed", "cancelled", "timeout")
-                        )
-                        if failed:
-                            label = (
-                                f"{r['mcp_server']}:{r['tool_name']}"
-                                if (r["mcp_server"] and r["tool_name"])
-                                else str(r["tool_name"] or "unknown")
-                            )
-                            m_tool_errors[label] += 1
-
-                    day = r["local_day"]
-                    if isinstance(day, str) and day:
-                        bucket = m_daily.setdefault(day, Counter())
-                        bucket["events"] += 1
-                        bucket[role] += 1
-
-                    has_tok = False
-                    for tkey in (
-                        "input_tokens",
-                        "output_tokens",
-                        "reasoning_tokens",
-                        "cache_read_tokens",
+                # 1. Core counts, token totals, and out-of-range token validation in SQL C.
+                try:
+                    agg = conn.execute(
+                        f"SELECT COUNT(*), COUNT(DISTINCT e.conv_id), "
+                        f"COALESCE(SUM(CASE WHEN e.event_role = 'reasoning' "
+                        f"THEN e.char_len ELSE 0 END), 0), "
+                        f"SUM(CASE WHEN e.input_tokens IS NOT NULL OR e.output_tokens IS NOT NULL "
+                        f"OR e.reasoning_tokens IS NOT NULL OR e.cache_read_tokens IS NOT NULL "
+                        f"THEN 1 ELSE 0 END), "
+                        f"COALESCE(SUM(COALESCE(e.input_tokens, 0)), 0), "
+                        f"COALESCE(SUM(COALESCE(e.output_tokens, 0)), 0), "
+                        f"COALESCE(SUM(COALESCE(e.reasoning_tokens, 0)), 0), "
+                        f"COALESCE(SUM(COALESCE(e.cache_read_tokens, 0)), 0), "
+                        f"SUM(CASE WHEN "
+                        f"(e.input_tokens IS NOT NULL AND "
+                        f"(e.input_tokens < 0 OR e.input_tokens > ?)) OR "
+                        f"(e.output_tokens IS NOT NULL AND "
+                        f"(e.output_tokens < 0 OR e.output_tokens > ?)) OR "
+                        f"(e.reasoning_tokens IS NOT NULL AND "
+                        f"(e.reasoning_tokens < 0 OR e.reasoning_tokens > ?)) OR "
+                        f"(e.cache_read_tokens IS NOT NULL AND "
+                        f"(e.cache_read_tokens < 0 OR e.cache_read_tokens > ?)) "
+                        f"THEN 1 ELSE 0 END) "
+                        f"{from_where}",
+                        [_MAX_SQL_TOKENS] * 4 + params,
+                    ).fetchone()
+                    m_events = _strict_sql_int(agg[0]) or 0
+                    m_conv_count = _strict_sql_int(agg[1]) or 0
+                    m_rchars = _strict_sql_int(agg[2]) or 0
+                    m_tok_events = _strict_sql_int(agg[3], allow_none=True) or 0
+                    bad_tok_cnt = _strict_sql_int(agg[8], allow_none=True) or 0
+                    if bad_tok_cnt > 0:
+                        raise ValueError("token column out of range")
+                    for idx_tok, tkey in enumerate(
+                        ("input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens"),
+                        start=4,
                     ):
-                        tval = _strict_sql_int(r[tkey], allow_none=True)
-                        if tval is not None and 0 <= tval <= _MAX_SQL_TOKENS:
-                            m_tok_totals[tkey] = min(_MAX_SQL_TOKENS, m_tok_totals[tkey] + tval)
-                            has_tok = True
-                        elif tval is not None:
-                            raise ValueError("token column out of range")
-                    if has_tok:
+                        tval = _strict_sql_int(agg[idx_tok], allow_none=True) or 0
+                        m_tok_totals[tkey] = min(_MAX_SQL_TOKENS, max(0, tval))
+                except sqlite3.OperationalError as ovf_exc:
+                    if "overflow" not in str(ovf_exc).lower():
+                        raise
+                    # Saturating fallback when 64-bit SUM() overflows near 2**63.
+                    base_agg = conn.execute(
+                        f"SELECT COUNT(*), COUNT(DISTINCT e.conv_id), "
+                        f"COALESCE(SUM(CASE WHEN e.event_role = 'reasoning' "
+                        f"THEN e.char_len ELSE 0 END), 0) "
+                        f"{from_where}",
+                        params,
+                    ).fetchone()
+                    m_events = _strict_sql_int(base_agg[0]) or 0
+                    m_conv_count = _strict_sql_int(base_agg[1]) or 0
+                    m_rchars = _strict_sql_int(base_agg[2]) or 0
+                    m_tok_events = 0
+                    tok_cur = conn.execute(
+                        f"SELECT e.input_tokens, e.output_tokens, "
+                        f"e.reasoning_tokens, e.cache_read_tokens "
+                        f"{from_where} AND ("
+                        f"e.input_tokens IS NOT NULL OR e.output_tokens IS NOT NULL "
+                        f"OR e.reasoning_tokens IS NOT NULL OR e.cache_read_tokens IS NOT NULL)",
+                        params,
+                    )
+                    for trow in tok_cur:
                         m_tok_events += 1
+                        for idx_tok, tkey in enumerate(
+                            (
+                                "input_tokens",
+                                "output_tokens",
+                                "reasoning_tokens",
+                                "cache_read_tokens",
+                            )
+                        ):
+                            tval = _strict_sql_int(trow[idx_tok], allow_none=True)
+                            if tval is not None:
+                                if not (0 <= tval <= _MAX_SQL_TOKENS):
+                                    raise ValueError("token column out of range") from None
+                                m_tok_totals[tkey] = min(
+                                    _MAX_SQL_TOKENS, m_tok_totals[tkey] + tval
+                                )
+
+                # 2. Facet GROUP BY queries (runs in SQLite C — orders of magnitude faster).
+                for role_val, cnt in conn.execute(
+                    f"SELECT e.event_role, COUNT(*) {from_where} GROUP BY e.event_role", params
+                ):
+                    m_by_role[str(role_val)] += int(cnt)
+                for h_val, cnt in conn.execute(
+                    f"SELECT COALESCE(c.harness, 'unknown'), COUNT(*) {from_where} "
+                    f"GROUP BY COALESCE(c.harness, 'unknown')",
+                    params,
+                ):
+                    m_by_harness[str(h_val)] += int(cnt)
+                for mod_val, cnt in conn.execute(
+                    f"SELECT e.model, COUNT(*) {from_where} "
+                    f"AND e.model IS NOT NULL AND e.model != '' "
+                    f"AND e.event_role IN ('assistant', 'reasoning', 'tool_call') "
+                    f"GROUP BY e.model",
+                    params,
+                ):
+                    m_by_model[str(mod_val)] += int(cnt)
+                for inv_val, cnt in conn.execute(
+                    f"SELECT e.invocation_kind, COUNT(*) {from_where} "
+                    f"AND e.event_role != 'tool_result' "
+                    f"AND e.invocation_kind IS NOT NULL AND e.invocation_kind != '' "
+                    f"GROUP BY e.invocation_kind",
+                    params,
+                ):
+                    m_by_invocation[str(inv_val)] += int(cnt)
+                for sk_val, cnt in conn.execute(
+                    f"SELECT e.skill_name, COUNT(*) {from_where} "
+                    f"AND e.event_role != 'tool_result' "
+                    f"AND e.skill_name IS NOT NULL AND e.skill_name != '' "
+                    f"GROUP BY e.skill_name",
+                    params,
+                ):
+                    m_skills[str(sk_val)] += int(cnt)
+                for srv_val, tool_val, cnt in conn.execute(
+                    f"SELECT e.mcp_server, e.tool_name, COUNT(*) {from_where} "
+                    f"AND e.event_role != 'tool_result' "
+                    f"AND e.mcp_server IS NOT NULL AND e.mcp_server != '' "
+                    f"GROUP BY e.mcp_server, e.tool_name",
+                    params,
+                ):
+                    srv = str(srv_val)
+                    m_mcp_servers[srv] += int(cnt)
+                    if tool_val:
+                        m_mcp_tools[f"{srv}:{tool_val}"] += int(cnt)
+                for pl_val, cnt in conn.execute(
+                    f"SELECT e.plugin_name, COUNT(*) {from_where} "
+                    f"AND e.event_role != 'tool_result' "
+                    f"AND e.plugin_name IS NOT NULL AND e.plugin_name != '' "
+                    f"GROUP BY e.plugin_name",
+                    params,
+                ):
+                    m_plugins[str(pl_val)] += int(cnt)
+                for sub_val, cnt in conn.execute(
+                    f"SELECT e.subagent_target, COUNT(*) {from_where} "
+                    f"AND e.event_role != 'tool_result' "
+                    f"AND e.subagent_target IS NOT NULL AND e.subagent_target != '' "
+                    f"GROUP BY e.subagent_target",
+                    params,
+                ):
+                    m_subagents[str(sub_val)] += int(cnt)
+                for srv_val, tool_val, cnt in conn.execute(
+                    f"SELECT e.mcp_server, e.tool_name, COUNT(*) {from_where} "
+                    f"AND e.event_role = 'tool_call' "
+                    f"AND e.tool_name IS NOT NULL AND e.tool_name != '' "
+                    f"GROUP BY e.mcp_server, e.tool_name",
+                    params,
+                ):
+                    label = f"{srv_val}:{tool_val}" if srv_val else str(tool_val)
+                    m_tools[label] += int(cnt)
+                for srv_val, tool_val, cnt in conn.execute(
+                    f"SELECT e.mcp_server, e.tool_name, COUNT(*) {from_where} "
+                    f"AND e.event_role = 'tool_result' "
+                    f"AND (e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
+                    f"OR (e.err_sig IS NOT NULL AND e.err_sig != '') "
+                    f"OR e.tool_status IN ('failed', 'cancelled', 'timeout')) "
+                    f"GROUP BY e.mcp_server, e.tool_name",
+                    params,
+                ):
+                    label = (
+                        f"{srv_val}:{tool_val}"
+                        if (srv_val and tool_val)
+                        else str(tool_val or "unknown")
+                    )
+                    m_tool_errors[label] += int(cnt)
+                for day_val, role_val, cnt in conn.execute(
+                    f"SELECT e.local_day, e.event_role, COUNT(*) {from_where} "
+                    f"AND e.local_day IS NOT NULL AND e.local_day != '' "
+                    f"GROUP BY e.local_day, e.event_role",
+                    params,
+                ):
+                    bucket = m_daily.setdefault(str(day_val), Counter())
+                    n_cnt = int(cnt)
+                    bucket["events"] += n_cnt
+                    bucket[str(role_val)] += n_cnt
             except (sqlite3.Error, ValueError, TypeError, OverflowError):
                 skipped.append(f"{mach}: aggregation query or row validation failed")
                 continue
@@ -2559,7 +3154,7 @@ def summarize_telemetry_root(
             tool_errors.update(m_tool_errors)
             for d_key, d_cnt in m_daily.items():
                 daily.setdefault(d_key, Counter()).update(d_cnt)
-            distinct_convs.update(m_convs)
+            total_convs += m_conv_count
             total_events += m_events
             reasoning_chars += m_rchars
             for tkey, m_tval in m_tok_totals.items():
@@ -2582,7 +3177,7 @@ def summarize_telemetry_root(
     ]
 
     return {
-        "conversations_matched": len(distinct_convs),
+        "conversations_matched": total_convs,
         "events_matched": total_events,
         "reasoning_chars": reasoning_chars,
         "token_usage": {

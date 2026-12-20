@@ -81,15 +81,78 @@ def run_transcripts_mcp(args: Any, ctx: Any, *, err: Any = None) -> int:
     return impl(args, ctx, err=err)
 
 
+def run_server(args: Any, ctx: Any, *, err: Any = None) -> int:
+    """``aitopsy server`` (protocol command; bypasses the JSON envelope)."""
+    from aitopsy.remote.server import run_server as impl
+
+    return impl(args, ctx, err=err)
+
+
+def run_push(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy push`` (lazy: loads stdlib sync client only when run)."""
+    from aitopsy.remote.client import run_push as impl
+
+    return impl(args, ctx)
+
+
+def run_pull(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy pull`` (lazy: loads stdlib sync client only when run)."""
+    from aitopsy.remote.client import run_pull as impl
+
+    return impl(args, ctx)
+
+
+def run_init(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy init`` (guided first-run setup)."""
+    from aitopsy.commands.ux_cmd import run_init as impl
+
+    return impl(args, ctx)
+
+
+def run_status(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy status`` (1-command dashboard)."""
+    from aitopsy.commands.ux_cmd import run_status as impl
+
+    return impl(args, ctx)
+
+
+def run_skill(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy skill`` (show or install bundled AI Agent Skill)."""
+    from aitopsy.commands.ux_cmd import run_skill as impl
+
+    return impl(args, ctx)
+
+
+def run_find(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy find`` (fast local search & telemetry summary over exported mirrors)."""
+    from aitopsy.commands.find_cmd import run_find as impl
+
+    return impl(args, ctx)
+
+
+def run_audit_mirror(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy audit-mirror`` (crime-scene audit over exported telemetry.sqlite)."""
+    from aitopsy.commands.mirror_audit_cmd import run_audit_mirror as impl
+
+    return impl(args, ctx)
+
+
 def run_transcripts(args: Any, ctx: Any) -> dict[str, Any]:
     """``aitopsy transcripts`` (lazy: the source readers load only when it runs)."""
     from pathlib import Path
 
+    from aitopsy.commands.ux_cmd import prompt_detail_mode
     from aitopsy.transcripts import SOURCES, export_transcripts
 
     roots = getattr(args, "roots", None)
     hide = getattr(args, "hide_list", None)
     srcs = getattr(args, "sources", None)
+    detail = getattr(args, "detail", None)
+    if detail is None and ctx.config.source_path is None:
+        detail = prompt_detail_mode(
+            json_mode=bool(getattr(args, "json", False)),
+            default=ctx.config.transcripts.detail,
+        )
     return export_transcripts(
         ctx.config, Path(args.out), roots=[Path(r) for r in roots] if roots else None,
         hide_list=Path(hide) if hide else None,
@@ -98,7 +161,10 @@ def run_transcripts(args: Any, ctx: Any) -> dict[str, Any]:
         isolated=getattr(args, "isolated", None),
         unknown_workspace=getattr(args, "unknown_workspace", None),
         tool_paths=getattr(args, "tool_paths", None),
-        detail=getattr(args, "detail", None),
+        detail=detail,
+        explain=bool(getattr(args, "explain", False)),
+        force=bool(getattr(args, "force", False)),
+        cache_dir=ctx.paths.cache_dir,
     )
 
 
@@ -220,8 +286,21 @@ HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
     "carry-withdrawals": run_carry_withdrawals,
     "transcripts": run_transcripts,
     "transcripts-mcp": run_transcripts_mcp,
+    "server": run_server,
+    "push": run_push,
+    "pull": run_pull,
+    "init": run_init,
+    "status": run_status,
+    "skill": run_skill,
+    "find": run_find,
+    "audit-mirror": run_audit_mirror,
     **WAVE9_HANDLERS,
     **CURATION_HANDLERS,
+}
+
+_PROTOCOL_HANDLERS: dict[str, Callable[..., int]] = {
+    "transcripts-mcp": run_transcripts_mcp,
+    "server": run_server,
 }
 
 
@@ -237,9 +316,9 @@ def register_commands(subparsers: Any) -> None:
         for flags, kwargs in (*specs, *EXTRA_ARGS.get(name, ())):
             parser.add_argument(*flags, **kwargs)
         parser.set_defaults(handler=HANDLERS[name])
-        if name in STDIO_HANDLERS or name == "transcripts-mcp":
+        if name in STDIO_HANDLERS or name in _PROTOCOL_HANDLERS:
             parser.set_defaults(
-                stdio_handler=STDIO_HANDLERS.get(name, run_transcripts_mcp)
+                stdio_handler=STDIO_HANDLERS.get(name) or _PROTOCOL_HANDLERS[name]
             )
 
 

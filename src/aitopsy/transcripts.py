@@ -13,7 +13,8 @@ Every conversation ends in one of three places:
   conversation that names no workspace cannot be checked and is treated the same way.
 * **hidden**: written below ``hidden/``, which is meant never to leave the machine: a
   conversation answered by a model the owner runs (``model:`` lines of the hide list),
-  one in which the owner typed ``/private``, one the hide list names, one whose store can
+  one in which the owner typed ``/private`` or whose workspace holds ``.aitopsy-private``
+  (in every ``isolated`` mode), one the hide list names, one whose store can
   use local models and records none, and one whose text the sanitizer cannot settle.
 * **open**: everything else, written below ``open/`` after secrets and identifiers were
   masked. A model that runs elsewhere has read these already.
@@ -38,34 +39,40 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import enum
 import errno
 import fnmatch
 import hashlib
 import html
 import json
 import os
+import pickle
 import posixpath
 import re
 import shlex
 import shutil
 import socket
 import stat
+import struct
 import sys
 import tempfile
+import time
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, tzinfo
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from aitopsy import __version__
 from aitopsy import telemetry as _telem_mod
 from aitopsy.config import AitopsyConfig
 from aitopsy.discovery.roots import PathFilter, configured_filter
 from aitopsy.discovery.scanner import scan
 from aitopsy.domain.evidence import AuthorKind, CanonicalEvent, MessageKind
-from aitopsy.domain.source import StoreStatus
+from aitopsy.domain.source import NativeChatRef, StoreStatus
 from aitopsy.errors import AitopsyError, PolicyBlockedError, RetryableError, UsageError
 from aitopsy.evidence.backstop import BackstopTracker
 from aitopsy.evidence.normalization_types import NormalizedConversation, RawConversation
@@ -79,15 +86,16 @@ from aitopsy.telemetry import (
     TELEMETRY_DB_NAME,
     TELEMETRY_MANIFEST_NAME,
     ConversationTelemetry,
-    build_telemetry_sqlite,
-    compute_generation_digest,
+    StreamingTelemetryWriter,
+    compute_generation_digest_from_digests,
     extract_conversation_telemetry,
-    frozen_open_db_is_safe,
+    frozen_open_db_is_safe_from_digests,
     generation_is_current,
     invalidate_lane_telemetry,
     publish_staged_telemetry,
     sanitize_telemetry_for_open,
 )
+from aitopsy.transcripts_cache import MemberEntry, StoreEntry, TranscriptCache, cache_file
 
 _DEFAULT_SANITIZE = sanitize
 _COPY_LINK_KINDS = frozenset(
@@ -107,6 +115,7 @@ MARKER = re.compile(r"(?mi)^\s*/private(?:\s|$)|<command-name>\s*/?private\s*</c
 HIDE_LIST_NAME = "hide.txt"
 COPY_MIN_CHARS = 200  # a reply this long, found in two conversations, makes them copies
 _MODEL_LINE = re.compile(r"(?i)^model\s*:\s*(.+)$")
+_SOURCE_LINE = re.compile(r"(?i)^(?:harness|source)\s*:\s*(.+)$")
 _HOSTED_ONLY_STORES = ("claude_code",)  # stores whose replies always record their model
 _HUMAN = (AuthorKind.HUMAN_TYPED, AuthorKind.HUMAN_PASTED)
 _TOOLS = (AuthorKind.TOOL_CALL, AuthorKind.TOOL_RESULT)
@@ -136,9 +145,9 @@ R_UNKNOWN, R_PATH, R_KEY, R_WORKSPACE, R_TOOLS, R_FOLDER = (
     "unknown_workspace", "excluded_path", "project_key", "workspace", "tool_paths",
     "excluded_source")
 # Reasons a conversation is kept in ``hidden/``.
-H_MODEL, H_NO_MODEL, H_MARKER, H_LIST, H_ISOLATED, H_MASK, H_UNKNOWN, H_TOOLS = (
+H_MODEL, H_NO_MODEL, H_MARKER, H_LIST, H_ISOLATED, H_MASK, H_UNKNOWN, H_TOOLS, H_SOURCE = (
     "local_model", "model_unknown", "marker", "hide_list", "isolated", "masking",
-    "unknown_workspace", "tool_paths")
+    "unknown_workspace", "tool_paths", "private_source")
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,17 +220,18 @@ class Summary:
 
 @dataclass(frozen=True, slots=True)
 class HideRules:
-    """The hide list: patterns of conversations, and of models the owner runs."""
+    """The hide list: patterns of conversations, models the owner runs, and private sources."""
 
     patterns: tuple[str, ...] = ()
     models: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
 class _Conv:
     """One conversation read in this run and what decides its place."""
 
-    conv: NormalizedConversation
+    conv: NormalizedConversation | None
     workspaces: list[str]  # as written by the store, first seen first
     keys: list[str]  # what a hide-list pattern is matched against
     natives: list[tuple[str, str]]  # (store, native id) of every source of it
@@ -237,7 +247,14 @@ class _Conv:
     occ_by_id: Mapping[str, Any] = field(default_factory=dict)
     pre_sanitized: bool = False
     listed: bool = False  # the hide list names it
+    source_private: bool = False  # harness/source marked private by config or hide list
     mask_failed: bool = False  # open/ sanitization failed to converge
+    conv_id: str = ""
+    spill_path: Path | None = None
+    marked_text: bool = False  # the owner typed the marker (``marked`` adds the workspace)
+    iso_facts: list[Any] | None = None  # :func:`_isolation_facts` (``isolated`` adds git)
+    conv_key: str = ""  # digest of everything its file is built from ("": not cached)
+    batch_key: str = ""  # the cache key of the batch it was normalized in
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,29 +339,43 @@ def read_hide_list(path: Path | None, *, required: bool = False) -> HideRules:
         return HideRules()
     patterns: list[str] = []
     models: list[str] = []
+    sources: list[str] = []
     for line in text.splitlines():
         entry = line.split("#", 1)[0].strip()
         model = _MODEL_LINE.match(entry)
+        source = _SOURCE_LINE.match(entry)
         if model:
             models.append(model[1].strip().lower())
+        elif source:
+            sources.append(source[1].strip().lower())
         elif entry:
             patterns.append(entry)
-    return HideRules(tuple(patterns), tuple(m for m in models if m))
+    return HideRules(
+        tuple(patterns),
+        tuple(m for m in models if m),
+        tuple(s for s in sources if s),
+    )
 
 
 def merge_hide_rules(base: HideRules, transcripts_cfg: Any) -> HideRules:
-    """Merge ``[transcripts].hide`` and ``[transcripts].local_models`` additively with ``base``."""
+    """Merge ``[transcripts].hide``, ``local_models``, and ``private_sources`` with ``base``."""
     patterns: list[str] = []
     models: list[str] = []
+    sources: list[str] = []
     for raw in getattr(transcripts_cfg, "hide", ()) or ():
         entry = str(raw).strip()
         if not entry:
             continue
         model = _MODEL_LINE.match(entry)
+        source = _SOURCE_LINE.match(entry)
         if model:
             val = model[1].strip().lower()
             if val:
                 models.append(val)
+        elif source:
+            val = source[1].strip().lower()
+            if val:
+                sources.append(val)
         else:
             patterns.append(entry)
     for raw in getattr(transcripts_cfg, "local_models", ()) or ():
@@ -355,11 +386,21 @@ def merge_hide_rules(base: HideRules, transcripts_cfg: Any) -> HideRules:
         val = (model[1].strip() if model else entry).lower()
         if val:
             models.append(val)
+    for raw in getattr(transcripts_cfg, "private_sources", ()) or ():
+        entry = str(raw).strip()
+        if not entry:
+            continue
+        source = _SOURCE_LINE.match(entry)
+        val = (source[1].strip() if source else entry).lower()
+        if val:
+            sources.append(val)
     patterns.extend(base.patterns)
     models.extend(base.models)
+    sources.extend(base.sources)
     return HideRules(
         tuple(dict.fromkeys(patterns)),
         tuple(dict.fromkeys(m for m in models if m)),
+        tuple(dict.fromkeys(s for s in sources if s)),
     )
 
 
@@ -393,13 +434,152 @@ def path_forms(path: str) -> list[str]:
     return list(forms)
 
 
+_PRIVATE_MARKER_NAME = ".aitopsy-private"
+_WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+_SENSITIVE_BASENAMES = frozenset({
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+    "application_default_credentials.json",
+    ".env", ".env.local", ".env.production", ".env.prod", ".env.staging",
+    ".env.secret", ".env.development", ".env.dev", ".envrc",
+})
+_SAFE_ENV_SUFFIXES = (".example", ".sample", ".template", ".dist")
+_SAFE_SSH_NAMES = frozenset({"known_hosts", "known_hosts.old", "config"})
+
+
+def _candidate_os_paths(workspace: str) -> list[Path]:
+    """Convert an absolute POSIX/Windows/WSL workspace string into host-OS ``Path`` candidates."""
+    text = workspace.strip().replace("\\\\", "\\")
+    if not text:
+        return []
+    out: list[Path] = []
+    if text.startswith("~"):
+        out.append(Path(text).expanduser())
+    elif os.name == "posix":
+        m = _WIN_DRIVE_RE.match(text)
+        if m:
+            drive = m.group(1).lower()
+            rest = _SEPS.sub("/", m.group(2)).lstrip("/")
+            out.append(Path(f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"))
+        elif text.startswith("/"):
+            out.append(Path(text))
+    else:
+        m = _MNT.match(_SEPS.sub("/", text))
+        if m:
+            out.append(Path(f"{m.group(1).upper()}:/{m.group(2)}"))
+        elif _WIN_DRIVE_RE.match(text) or text.startswith("\\\\"):
+            out.append(Path(text))
+    seen: list[Path] = []
+    for p in out:
+        if p.is_absolute() and p not in seen:
+            seen.append(p)
+    return seen
+
+
+def _has_private_marker(workspace: str, cache: dict[str, bool] | None = None) -> bool:
+    """True when ``workspace`` or any ancestor up to ``~``/root contains ``.aitopsy-private``."""
+    key = f"marker:{workspace}"
+    if cache is not None and key in cache:
+        return cache[key]
+    found = False
+    try:
+        home = Path.home()
+        for start in _candidate_os_paths(workspace):
+            cur = start
+            try:
+                if cur.is_file():
+                    cur = cur.parent
+            except OSError:
+                continue
+            visited: set[Path] = set()
+            while cur not in visited:
+                visited.add(cur)
+                if (cur / _PRIVATE_MARKER_NAME).exists():
+                    found = True
+                    break
+                if cur == home or cur.parent == cur:
+                    break
+                cur = cur.parent
+            if found:
+                break
+    except OSError:
+        found = False
+    if cache is not None:
+        cache[key] = found
+    return found
+
+
+def _workspace_state_entry(workspace: str, cache: dict[str, bool] | None = None) -> list[Any]:
+    """``[marker, main_checkout, main_marker, remotes]`` of ``workspace`` as seen right now."""
+    main, remotes = git_identity(workspace)
+    return [
+        _has_private_marker(workspace, cache),
+        main,
+        _has_private_marker(main, cache) if main else False,
+        sorted(remotes),
+    ]
+
+
+def _workspaces_marked(
+    workspaces: Sequence[str],
+    cache: dict[str, bool] | None = None,
+    seen: dict[str, list[Any] | None] | None = None,
+) -> bool:
+    """True when a workspace (or the main checkout of its worktree) has ``.aitopsy-private``.
+
+    ``seen`` records, per workspace, the marker and git state this decision was made on,
+    so the fast-path signature stores what placement saw rather than a later re-read.
+    """
+    marked = False
+    for workspace in workspaces:
+        entry = seen.get(workspace) if seen is not None else None
+        if entry is None:
+            entry = _workspace_state_entry(workspace, cache)
+            if seen is not None and workspace not in seen:  # keep a recorded conflict
+                seen[workspace] = entry
+        marked = marked or bool(entry[0] or entry[2])  # record every workspace, no early exit
+    return marked
+
+
+def _is_sensitive_secret_path(path: str) -> bool:
+    """High-precision check for unmistakable local credential/key files."""
+    norm = _SEPS.sub("/", path).strip().lower()
+    if not norm:
+        return False
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts:
+        return False
+    base = parts[-1]
+    if base.endswith(_SAFE_ENV_SUFFIXES) or base.endswith(".pub"):
+        return False
+    if base == ".env" or base.startswith(".env."):
+        return True
+    if base in _SENSITIVE_BASENAMES:
+        return True
+    if base.endswith((".pem", ".key")):
+        return True
+    if ".ssh" in parts:
+        return base not in _SAFE_SSH_NAMES
+    if ".gnupg" in parts:
+        return True
+    if ".aws" in parts and base in ("credentials", "config"):
+        return True
+    if ".docker" in parts and base == "config.json":
+        return True
+    if ".azure" in parts and base in ("accesstokens.json", "msal_token_cache.json"):
+        return True
+    return ".kube" in parts and base == "config"
+
+
 def _covered(path: str, matcher: RestrictedMatcher, path_filter: PathFilter,
              known: dict[str, bool] | None = None) -> bool:
-    """An exclusion or a restricted term covers ``path``; ``known`` remembers answers."""
+    """An exclusion, restricted term, or secret file covers ``path``; ``known`` caches answers."""
     if known is not None and path in known:
         return known[path]
-    answer = any(path_filter.excludes(form) or matcher.match_path(form)
-                 for form in path_forms(path))
+    answer = _is_sensitive_secret_path(path) or any(
+        path_filter.excludes(form) or matcher.match_path(form)
+        for form in path_forms(path)
+    )
     if known is not None:
         known[path] = answer
     return answer
@@ -427,20 +607,67 @@ def isolation_reason(
     ran and which paths its tools touched count. ``refused`` says the exclusions keep it,
     or a part of it, out of its store.
     """
+    facts = _isolation_facts(conv, workspaces, matcher, path_filter, refused, known, raws)
+    return _isolation_from_facts(facts, workspaces, path_filter)
+
+
+def _isolation_facts(
+    conv: NormalizedConversation, workspaces: Sequence[str], matcher: RestrictedMatcher,
+    path_filter: PathFilter, refused: bool = False, known: dict[str, bool] | None = None,
+    raws: Sequence[RawConversation] = (),
+) -> list[Any]:
+    """What :func:`isolation_reason` decides from the conversation and the rules alone.
+
+    ``[pre, ws_hits, tools]``: the reason found before any workspace is checked, the
+    reason each workspace gives by itself, and the tool-path reason (computed only when
+    nothing else can decide). The git checkout behind each workspace is the one input
+    that changes without the conversation or the rules changing, so
+    :func:`_isolation_from_facts` reads it again every run.
+    """
     if refused:
-        return R_FOLDER
+        return [R_FOLDER, [], None]
     if not workspaces:
-        return R_UNKNOWN  # nothing to check the exclusions against
+        return [R_UNKNOWN, [], None]  # nothing to check the exclusions against
     if matcher.match_key(conv.label.project_id):
-        return R_KEY
+        return [R_KEY, [], None]
+    # A ``.aitopsy-private`` marker is no isolation reason: it marks the conversation
+    # (``_workspaces_marked``) so it lands in ``hidden/`` whatever ``isolated`` says.
+    ws_hits: list[str | None] = []
     for workspace in workspaces:
         if any(path_filter.excludes(form) for form in path_forms(workspace)):
-            return R_PATH
-        if any(matcher.workspace_reason(form) is not None for form in path_forms(workspace)):
-            return R_WORKSPACE
+            ws_hits.append(R_PATH)
+        elif any(matcher.workspace_reason(form) is not None for form in path_forms(workspace)):
+            ws_hits.append(R_WORKSPACE)
+        else:
+            ws_hits.append(None)
+    if any(ws_hits):
+        return [None, ws_hits, None]  # a workspace decides before the tools are read
+    return [None, ws_hits, _tool_paths_reason(conv, workspaces, matcher, path_filter, known,
+                                              raws)]
+
+
+def _isolation_from_facts(
+    facts: Sequence[Any], workspaces: Sequence[str], path_filter: PathFilter
+) -> str | None:
+    """:func:`isolation_reason` from :func:`_isolation_facts` and today's git checkouts."""
+    pre, ws_hits, tools = facts
+    if pre:
+        return str(pre)
+    for workspace, hit in zip(workspaces, ws_hits, strict=False):
+        if hit:
+            return str(hit)
         main, _remotes = git_identity(workspace)  # a worktree of an excluded checkout
         if main and any(path_filter.excludes(form) for form in path_forms(main)):
             return R_WORKSPACE
+    return str(tools) if tools else None
+
+
+def _tool_paths_reason(
+    conv: NormalizedConversation, workspaces: Sequence[str], matcher: RestrictedMatcher,
+    path_filter: PathFilter, known: dict[str, bool] | None,
+    raws: Sequence[RawConversation],
+) -> str | None:
+    """``R_TOOLS`` when a tool call of ``conv`` names an excluded or restricted path."""
     literal: list[str] = []
     for p in path_filter.exclude:
         if any(ch in p for ch in "*?["):
@@ -452,7 +679,12 @@ def isolation_reason(
             if masked_p and masked_p != norm_p:
                 literal.append(masked_p)
 
+    seen_blobs: set[str] = set()
+
     def _matches_tool_text(blob: str) -> bool:
+        if blob in seen_blobs:
+            return False
+        seen_blobs.add(blob)
         plain = _SEPS.sub("/", blob.replace("\\\\", "\\"))
         plain_low = plain.lower()
         if any(p and (p in plain or p.lower() in plain_low) for p in literal):
@@ -490,10 +722,8 @@ def _strings(value: Any) -> list[str]:
     return []
 
 
-def call_paths(text: str, workspaces: Sequence[str]) -> list[str]:
-    """Everything in a tool call that may name a path: each argument whole (a path may
-    hold spaces), each shell word of it, each bare token, and every relative one resolved
-    against the workspaces the conversation names."""
+@lru_cache(maxsize=8192)
+def _call_paths_cached(text: str, workspaces_key: tuple[str, ...]) -> tuple[str, ...]:
     arguments: list[str] = []
     start = text.find("(")
     if start > 0 and text.rstrip().endswith(")"):
@@ -519,11 +749,18 @@ def call_paths(text: str, workspaces: Sequence[str]) -> list[str]:
         plain = _SEPS.sub("/", candidate.replace("\\\\", "\\"))
         if _ABSOLUTE.match(candidate) or not plain:
             continue
-        for workspace in workspaces:
+        for workspace in workspaces_key:
             for form in path_forms(workspace):
                 resolved.setdefault(posixpath.normpath(
                     posixpath.join(_SEPS.sub("/", form), plain)))
-    return [*paths, *resolved]
+    return (*paths, *resolved)
+
+
+def call_paths(text: str, workspaces: Sequence[str]) -> list[str]:
+    """Everything in a tool call that may name a path: each argument whole (a path may
+    hold spaces), each shell word of it, each bare token, and every relative one resolved
+    against the workspaces the conversation names."""
+    return list(_call_paths_cached(text, tuple(workspaces)))
 
 
 # -- who answered, and what the owner asked for ----------------------------------------
@@ -615,7 +852,10 @@ def _spread(
     Copies are what normalization proved (a duplicate, a fork sharing its first turns),
     the same session of one harness found in two stores, cross-harness T3 wrapper links,
     and conversations that share a long reply or, having none, all they show."""
-    by_id = {c.conv.conv_id: i for i, c in enumerate(convs)}
+    by_id = {
+        (c.conv_id or (c.conv.conv_id if c.conv is not None else "")): i
+        for i, c in enumerate(convs)
+    }
 
     def groups(pairs: Iterable[tuple[int, int]]) -> list[list[int]]:
         parent = list(range(len(convs)))
@@ -726,6 +966,10 @@ def place(
         return HIDDEN, H_NO_MODEL
     if item.marked:
         return HIDDEN, H_MARKER
+    if item.source_private or (
+        bool(rules.sources) and any(src.lower() in rules.sources for src, _ in item.natives)
+    ):
+        return HIDDEN, H_SOURCE
     if item.listed:
         return HIDDEN, H_LIST
     return OPEN, ""
@@ -918,6 +1162,28 @@ def _slug(text: str, *, limit: int = 48) -> str:
     return f"_{cleaned}" if _WIN_RESERVED.match(cleaned) else cleaned
 
 
+def _san_text(
+    text: str, *, hosts: bool, secrets: bool, disabled_rules: tuple[str, ...]
+) -> str:
+    if not hosts and not secrets:
+        return text
+    if disabled_rules:
+        return sanitize(text, hosts=hosts, secrets=secrets, disabled_rules=disabled_rules).text
+    return sanitize(text, hosts=hosts, secrets=secrets).text
+
+
+def _has_residual(
+    text: str, *, hosts: bool, secrets: bool, disabled_rules: tuple[str, ...]
+) -> bool:
+    if not hosts and not secrets:
+        return False
+    if disabled_rules:
+        return bool(
+            residual_findings(text, hosts=hosts, secrets=secrets, disabled_rules=disabled_rules)
+        )
+    return bool(residual_findings(text, hosts=hosts, secrets=secrets))
+
+
 def _build(
     item: _Conv,
     lane: str,
@@ -926,6 +1192,12 @@ def _build(
     machine: str,
     *,
     detail: str = "prose",
+    open_hosts: bool = True,
+    open_secrets: bool = True,
+    scrub_hidden: bool = True,
+    hidden_hosts: bool = False,
+    hidden_secrets: bool = True,
+    disabled_rules: tuple[str, ...] = (),
 ) -> tuple[_File | None, bool]:
     """The file of ``item`` in ``lane`` and whether masking failed for ``open/``."""
     conv = item.conv
@@ -936,6 +1208,8 @@ def _build(
     workspace = item.workspaces[0] if item.workspaces else "unknown"
     raw_title = _WS.sub(" ", _excerpt(conv.events) or conv.conv_id).strip()
     is_open = lane == OPEN
+    is_custom_san = sanitize is not _DEFAULT_SANITIZE
+    do_hidden_scrub = (not is_open) and scrub_hidden and (hidden_hosts or hidden_secrets)
     try:
         # Extract structured telemetry first (rel_path updated once first instant is known)
         telem = extract_conversation_telemetry(
@@ -950,8 +1224,8 @@ def _build(
             delegated=delegated,
             zone=zone,
             detail=detail,
-            hosts=is_open,
-            secrets=is_open,
+            hosts=open_hosts if is_open else (hidden_hosts if do_hidden_scrub else False),
+            secrets=open_secrets if is_open else (hidden_secrets if do_hidden_scrub else False),
         )
         if not has_visible and not any(
             ev.event_role in ("reasoning", "tool_call", "tool_result") and ev.text.strip()
@@ -964,10 +1238,25 @@ def _build(
         raw_proj = conv.label.project_id or "unknown"
         raw_cid = conv.conv_id
         if is_open:
-            raw_proj = sanitize(raw_proj, hosts=True, secrets=True).text
-            raw_cid = sanitize(raw_cid, hosts=True, secrets=True).text
-            if residual_findings(raw_proj, hosts=True, secrets=True) or residual_findings(
-                raw_cid, hosts=True, secrets=True
+            raw_proj = _san_text(
+                raw_proj, hosts=open_hosts, secrets=open_secrets, disabled_rules=disabled_rules
+            )
+            raw_cid = _san_text(
+                raw_cid, hosts=open_hosts, secrets=open_secrets, disabled_rules=disabled_rules
+            )
+            if is_custom_san and (
+                _has_residual(
+                    raw_proj,
+                    hosts=open_hosts,
+                    secrets=open_secrets,
+                    disabled_rules=disabled_rules,
+                )
+                or _has_residual(
+                    raw_cid,
+                    hosts=open_hosts,
+                    secrets=open_secrets,
+                    disabled_rules=disabled_rules,
+                )
             ):
                 raise PolicyBlockedError("residual findings in open filename component")
         project = _slug(raw_proj, limit=32)
@@ -977,27 +1266,61 @@ def _build(
         folder = f"{first:%Y/%m}" if first else "undated"
         stem = f"{first:%Y-%m-%d}_{name}" if first else name
         rel = "/".join(p for p in ("delegated" if delegated else "", folder, stem) if p)
-        if is_open and residual_findings(rel, hosts=True, secrets=True):
+        if is_open and _has_residual(
+            rel, hosts=open_hosts, secrets=open_secrets, disabled_rules=disabled_rules
+        ):
             raise PolicyBlockedError("residual findings in open relative path")
         telem = dataclasses.replace(telem, rel_path=rel)
         if is_open:
             fast_ok = (
                 item.pre_sanitized
-                and sanitize is _DEFAULT_SANITIZE
+                and not is_custom_san
+                and not disabled_rules
                 and _telem_mod.sanitize is _telem_mod._DEFAULT_SANITIZE
             )
             if fast_ok:
-                clean_head = sanitize(head_text, hosts=True, secrets=True).text
+                clean_head = _san_text(
+                    head_text, hosts=open_hosts, secrets=open_secrets, disabled_rules=disabled_rules
+                )
                 text = clean_head + body_text
-                if residual_findings(text, hosts=True, secrets=True):
-                    text = sanitize(text, hosts=True, secrets=True).text
-                    if residual_findings(text, hosts=True, secrets=True):
-                        raise PolicyBlockedError("residual findings in open markdown")
+                if _has_residual(
+                    text, hosts=open_hosts, secrets=open_secrets, disabled_rules=disabled_rules
+                ):
+                    text = _san_text(
+                        text, hosts=open_hosts, secrets=open_secrets, disabled_rules=disabled_rules
+                    )
             else:
-                text = sanitize(head_text + body_text, hosts=True, secrets=True).text
-                if residual_findings(text, hosts=True, secrets=True):
+                text = _san_text(
+                    head_text + body_text,
+                    hosts=open_hosts,
+                    secrets=open_secrets,
+                    disabled_rules=disabled_rules,
+                )
+                if is_custom_san and _has_residual(
+                    text, hosts=open_hosts, secrets=open_secrets, disabled_rules=disabled_rules
+                ):
                     raise PolicyBlockedError("residual findings in open markdown")
-            telem = sanitize_telemetry_for_open(telem, text_pre_sanitized=fast_ok)
+            telem = sanitize_telemetry_for_open(
+                telem,
+                text_pre_sanitized=fast_ok,
+                hosts=open_hosts,
+                secrets=open_secrets,
+                disabled_rules=disabled_rules,
+            )
+        elif do_hidden_scrub:
+            text = _san_text(
+                head_text + body_text,
+                hosts=hidden_hosts,
+                secrets=hidden_secrets,
+                disabled_rules=disabled_rules,
+            )
+            telem = sanitize_telemetry_for_open(
+                telem,
+                text_pre_sanitized=False,
+                hosts=hidden_hosts,
+                secrets=hidden_secrets,
+                disabled_rules=disabled_rules,
+            )
         else:
             text = head_text + body_text
     except PolicyBlockedError:
@@ -1019,10 +1342,23 @@ def _build(
     ), False
 
 
-def _day_files(files: Sequence[_File], lane: str, machine: str, zone_name: str,
+@dataclass(slots=True)
+class _FileMeta:
+    """Lightweight per-conversation metadata retained for day index generation only."""
+
+    lane: str
+    rel: str
+    project: str
+    harness: str
+    delegated: bool
+    excerpt: str
+    days: dict[str, tuple[str, int]]
+
+
+def _day_files(files: Sequence[_FileMeta], lane: str, machine: str, zone_name: str,
                ) -> dict[str, str]:
     """``days/<day>.md`` of ``lane``: the conversations active on each day."""
-    by_day: dict[str, list[tuple[str, int, _File]]] = {}
+    by_day: dict[str, list[tuple[str, int, _FileMeta]]] = {}
     for item in files:
         if item.lane != lane:
             continue
@@ -1068,6 +1404,66 @@ def _discard(scratch: Path) -> bool:
                 os.chmod(base / name, stat.S_IWRITE | stat.S_IREAD)
     shutil.rmtree(scratch, ignore_errors=True)
     return not scratch.exists()
+
+
+def _prune_digests(
+    root: Path,
+    wanted_digests: Mapping[str, bytes],
+    *,
+    changed: bool = False,
+    keep_telemetry: bool = False,
+    trusted: Container[str] = (),
+) -> tuple[int, int]:
+    """Remove every file below ``root`` not in ``wanted_digests`` (streaming SHA-256 check).
+
+    ``trusted`` files are reused unchanged from the last run, whose Markdown stats this
+    run verified: they are kept without being hashed again.
+    """
+    removed = unlinked_changed = 0
+    if not root.is_dir():
+        return 0, 0
+    for folder, _dirs, names in os.walk(root, topdown=False):
+        here = Path(folder)
+        for name in names:
+            path = here / name
+            rel_posix = path.relative_to(root).as_posix()
+            if here == root and name in _TELEMETRY_INTERNAL:
+                if not keep_telemetry:
+                    path.unlink(missing_ok=True)
+                continue
+            expected_sha = wanted_digests.get(rel_posix)
+            if expected_sha is None:
+                path.unlink()
+                removed += 1
+            elif changed and rel_posix not in trusted:
+                try:
+                    same = hashlib.sha256(path.read_bytes()).digest() == expected_sha
+                except OSError:
+                    same = False
+                if not same:
+                    path.unlink()
+                    unlinked_changed += 1
+        if here != root:
+            with contextlib.suppress(OSError):
+                here.rmdir()
+    return removed, unlinked_changed
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedFiles:
+    """Streaming stand-in for ``wanted: dict[str, str]`` passed to :func:`_fill`."""
+
+    stage_dir: Path
+    digests: Mapping[str, bytes]
+
+
+def _write_staged_md(stage_lane_dir: Path, rel: str, text: str) -> bytes:
+    """Write ``text`` to ``stage_lane_dir / rel`` and return its 32-byte SHA-256 digest."""
+    raw = text.encode("utf-8")
+    target = stage_lane_dir / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw)
+    return hashlib.sha256(raw).digest()
 
 
 def _prune(
@@ -1142,9 +1538,49 @@ def run_lock(out_dir: Path, machine: str) -> Any:
         handle.close()  # releases the lock
 
 
-def _fill(root: Path, wanted: Mapping[str, str]) -> tuple[int, int]:
+def _atomic_move_file(src: Path, dst: Path) -> None:
+    """Move ``src`` to ``dst`` atomically, falling back to same-volume copy on EXDEV."""
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    part = dst.with_name(dst.name + ".part")
+    try:
+        shutil.copyfile(src, part)
+        os.replace(part, dst)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        raise
+    with contextlib.suppress(OSError):
+        src.unlink(missing_ok=True)
+
+
+def _fill(root: Path, wanted: Mapping[str, str] | _StagedFiles) -> tuple[int, int]:
     """Write what differs from what is there. Returns ``(written, unchanged)``."""
     written = unchanged = 0
+    if isinstance(wanted, _StagedFiles):
+        for rel, expected_sha in wanted.digests.items():
+            path = root / rel
+            staged = wanted.stage_dir / rel
+            try:
+                same = (
+                    path.is_file()
+                    and hashlib.sha256(path.read_bytes()).digest() == expected_sha
+                )
+            except OSError:
+                same = False
+            if same:
+                unchanged += 1
+                with contextlib.suppress(OSError):
+                    staged.unlink(missing_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_move_file(staged, path)
+            written += 1
+        return written, unchanged
     for rel, text in wanted.items():
         path = root / rel
         data = text.encode("utf-8")
@@ -1169,6 +1605,184 @@ def _fill(root: Path, wanted: Mapping[str, str]) -> tuple[int, int]:
 
 
 # -- reading the stores ------------------------------------------------------------------
+_RECENT_NS = 2_000_000_000  # a file this recently modified may still be changing
+
+
+class _CacheStale(Exception):
+    """The cache no longer describes the sources (they changed under the run): go cold."""
+
+
+@dataclass(slots=True)
+class _Batch:
+    """One normalization batch: chats of one store, in the order the planner decided."""
+
+    store: StoreEntry
+    rank: int
+    members: list[int]  # positions in ``store.chats``
+    payload: Any = None  # the raw chats read this run (list, spill file(s)) or ``None``
+    partial: dict[int, Any] = field(default_factory=dict)  # some of them (position -> raw)
+    key: str = ""  # cache key ("": no cache)
+    convs: list[_Conv] = field(default_factory=list)
+    clean: bool = False  # its normalization comes from the cache
+
+
+@dataclass(slots=True)
+class _RunCache:
+    """The incremental state of one run (``prior`` is empty in a cold run)."""
+
+    cache: TranscriptCache
+    prior: dict[str, StoreEntry]
+    prior_batches: set[str]
+    outputs: dict[tuple[str, str], tuple[str, bool, dict[str, Any]]]
+    started_ns: int
+    stores: list[StoreEntry] = field(default_factory=list)
+    batches: dict[str, list[dict[str, Any]] | None] = field(default_factory=dict)
+    materialize: Callable[[set[str]], None] | None = None
+    reread: int = 0  # chats read again only because a batch needed them
+    stores_reused: int = 0
+    members_read: int = 0
+
+
+def _batch_key(store: StoreEntry, members: Sequence[int], backstop: BackstopTracker) -> str:
+    """Digest of everything normalizing a batch reads: its raw chats in order, whether
+    the exclusions refuse each, and the backstop class of their user blocks."""
+    rows = []
+    for pos in members:
+        f = store.chats[pos]
+        rows.append([f.conv_id, f.digest, f.refused, backstop.signature_of(f.blocks)])
+    blob = json.dumps([store.store_id, rows], separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _canon(value: Any) -> Any:
+    """``value`` as plain JSON data that does not depend on the process: sets and
+    mappings in sorted order (``hash(str)`` is salted per process, so set iteration and
+    pickled bytes differ between runs), dataclasses and enums tagged with their type."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, enum.Enum):
+        return {"__enum__": [type(value).__name__, _canon(value.value)]}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {"__dc__": type(value).__name__,
+                "f": [[f.name, _canon(getattr(value, f.name))] for f in dataclasses.fields(value)]}
+    if isinstance(value, Mapping):
+        items = [[_canon(k), _canon(v)] for k, v in value.items()]
+        return {"__map__": sorted(items, key=_canon_order)}
+    if isinstance(value, (set, frozenset)):
+        return {"__set__": sorted((_canon(v) for v in value), key=_canon_order)}
+    if isinstance(value, (list, tuple)):
+        return [_canon(v) for v in value]
+    if isinstance(value, bytes):
+        return {"__bytes__": value.hex()}
+    return {"__repr__": f"{type(value).__name__}:{value!r}"}
+
+
+def _canon_order(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _payload_key(payload: Any) -> str:
+    """Digest of everything a conversation's file is built from (stable across runs)."""
+    blob = json.dumps(_canon(payload), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _convs_of_batch(
+    batch: Any, raws: Sequence[RawConversation], aid: str, matcher: RestrictedMatcher,
+    path_filter: PathFilter, refused: Iterable[str] | frozenset[str],
+    known: dict[str, bool], ws_seen: dict[str, list[Any] | None], *,
+    spill: Callable[[int], Path] | None = None, want_key: bool = False,
+) -> list[_Conv]:
+    """The conversations of one normalized batch and what decides their place.
+
+    With ``spill`` each conversation's payload is pickled to ``spill(index)`` and only
+    its facts stay in memory. With ``want_key`` each gets a ``conv_key``: the digest of
+    that payload, which is everything its file is built from (a copy elsewhere in the
+    batch changing does not change it, so its file is reused).
+    """
+    refused_ids = refused if isinstance(refused, (set, frozenset)) else set(refused)
+    by_id = {r.conv_id: r for r in raws}
+    occ_by_id = {o.occurrence_id: o for o in batch.occurrences}
+    primaries = dict(getattr(batch, "primary", None) or {})
+    out: list[_Conv] = []
+    for c_i, conv in enumerate(batch.conversations):
+        mine = [by_id[c] for c in dict.fromkeys((conv.conv_id, *conv.source_conv_ids))
+                if c in by_id]
+        workspaces = _workspaces(mine)
+        models, missing = _models(mine)
+        natives = [(aid, str(r.native_id)) for r in mine if r.native_id]
+        # Slice occurrences & primary map strictly to this single conversation so
+        # multi-conversation batches never amplify pickle/RAM size by N^2.
+        conv_oids = {oid for ev in conv.events for oid in ev.occurrence_ids}
+        conv_occ = {oid: occ_by_id[oid] for oid in conv_oids if oid in occ_by_id}
+        conv_eids = {ev.event_id for ev in conv.events}
+        conv_primaries = {eid: primaries[eid] for eid in conv_eids if eid in primaries}
+        iso_facts = _isolation_facts(
+            conv, workspaces, matcher, path_filter,
+            refused=any(r.conv_id in refused_ids for r in mine), known=known, raws=mine,
+        )
+        marked_text = _marked(conv, mine)
+        sp = None
+        payload = (conv, mine, conv_primaries, conv_occ)
+        if spill is not None:
+            sp = spill(c_i)
+            with sp.open("wb") as fh:
+                pickle.dump(payload, fh, pickle.HIGHEST_PROTOCOL)
+        out.append(_Conv(
+            conv=None if sp is not None else conv,
+            conv_id=conv.conv_id,
+            spill_path=sp,
+            workspaces=workspaces,
+            keys=sorted({k for k in (conv.conv_id, conv.label.project_id or "",
+                                     *conv.source_conv_ids, *(n for _s, n in natives)) if k}),
+            natives=natives, models=models,
+            no_model=missing and aid not in _HOSTED_ONLY_STORES,
+            marked=_workspaces_marked(workspaces, known, ws_seen) or marked_text,
+            isolated=_isolation_from_facts(iso_facts, workspaces, path_filter),
+            copy_of=conv.duplicate.lineage_of if conv.duplicate is not None else None,
+            fork_of=conv.lineage.of if conv.lineage is not None else None,
+            replies=_replies(conv),
+            raws=[] if sp is not None else mine,
+            primaries={} if sp is not None else conv_primaries,
+            occ_by_id={} if sp is not None else conv_occ,
+            pre_sanitized=False,
+            marked_text=marked_text,
+            iso_facts=iso_facts,
+            conv_key=_payload_key(payload) if want_key else "",
+        ))
+    return out
+
+
+def _conv_facts(item: _Conv) -> dict[str, Any]:
+    """What the cache keeps of a conversation decided from its batch alone."""
+    return {
+        "conv_id": item.conv_id, "workspaces": item.workspaces, "keys": item.keys,
+        "natives": [list(n) for n in item.natives], "models": item.models,
+        "no_model": item.no_model, "marked_text": item.marked_text,
+        "iso": item.iso_facts, "copy_of": item.copy_of, "fork_of": item.fork_of,
+        "replies": sorted(item.replies), "conv_key": item.conv_key,
+    }
+
+
+def _conv_from_facts(
+    facts: Mapping[str, Any], path_filter: PathFilter, known: dict[str, bool],
+    ws_seen: dict[str, list[Any] | None],
+) -> _Conv:
+    """A cached conversation, with today's markers and git checkouts applied."""
+    workspaces = list(facts["workspaces"])
+    iso_facts = list(facts["iso"])
+    return _Conv(
+        conv=None, conv_id=facts["conv_id"], workspaces=workspaces, keys=list(facts["keys"]),
+        natives=[(str(a), str(n)) for a, n in facts["natives"]], models=list(facts["models"]),
+        no_model=bool(facts["no_model"]),
+        marked=_workspaces_marked(workspaces, known, ws_seen) or bool(facts["marked_text"]),
+        isolated=_isolation_from_facts(iso_facts, workspaces, path_filter),
+        copy_of=facts["copy_of"], fork_of=facts["fork_of"],
+        replies=frozenset(facts["replies"]), marked_text=bool(facts["marked_text"]),
+        iso_facts=iso_facts, conv_key=str(facts.get("conv_key") or ""),
+    )
+
+
 def _collect(
     config: AitopsyConfig,
     roots: Sequence[Path] | None,
@@ -1176,17 +1790,35 @@ def _collect(
     scratch: Path,
     summary: Summary,
     isolated: str,
+    *,
+    detail: str = "prose",
+    workers: int = 1,
+    ws_seen: dict[str, list[Any] | None] | None = None,
+    run_cache: _RunCache | None = None,
 ) -> tuple[
     list[_Conv],
     list[tuple[tuple[str, str], tuple[str, str]]],
     list[tuple[tuple[str, str], str]],
     list[tuple[tuple[str, str], tuple[str, str]]],
 ]:
-    """Read every admitted store once per distinct snapshot view."""
-    from aitopsy.pipeline import ingest_helpers as ihelp  # local: heavy imports
+    """Read every admitted store once per distinct snapshot view.
+
+    ``ws_seen`` collects the marker and git state each workspace had when its
+    conversations were placed (``None`` for a workspace two workers saw differently).
+
+    With ``run_cache`` a store whose signature did not change is not read at all, a
+    store of member files reads only the members that changed, and a batch whose inputs
+    did not change takes its conversations from the cache. Everything the cache stands in
+    for is decided exactly as a full read would decide it: Pass 1 facts are replayed in
+    the same order, batches are planned by the same :class:`BatchPlanner`, and a batch
+    is reused only when its key (raw digests, refusals, backstop classes) is unchanged.
+    """
+    if ws_seen is None:
+        ws_seen = {}
     from aitopsy.pipeline import links as plinks
-    from aitopsy.pipeline.ingest import _conv_id, discovery_roots
+    from aitopsy.pipeline.ingest import discovery_roots
     from aitopsy.sources import discover_all
+    from aitopsy.transcripts_parallel import BatchPlanner, ChatFacts, decode_chat, load_raws
 
     adapters = {k: v for k, v in discover_all().items() if k in sources}
     found = discovery_roots(config, roots)
@@ -1205,18 +1837,41 @@ def _collect(
     for rank, cand in enumerate(report.candidates):
         if cand.status is StoreStatus.READY:
             ready.append((rank, cand, adapters[cand.adapter_id]))
+        elif (
+            cand.adapter_id == "antigravity"
+            and cand.kind in ("protobuf_dir", "protobuf")
+            and cand.status is StoreStatus.DETECTED_UNSUPPORTED
+        ):
+            summary.issues.append(
+                "antigravity: protobuf store skipped (optional [protobuf] extra not installed)"
+            )
         elif cand.status is not StoreStatus.EMPTY:
             summary.complete = False
             summary.issues.append(f"{cand.adapter_id}: store {cand.status.value}")
 
-    def snapshot(cand: Any, adapter: Any, where: str) -> tuple[Any, Any] | None:
+    has_filters = bool(path_filter.exclude or path_filter.restricted is not None)
+    reading_filter = everything if isolated in ("hidden", "open") else None
+    if reading_filter is not None:
+        for adapter in adapters.values():
+            adapter.set_path_filter(reading_filter)
+    want_digest = run_cache is not None
+    prior = run_cache.prior if run_cache is not None else {}
+    started_ns = run_cache.started_ns if run_cache is not None else 0
+    snap_seq = [0]
+
+    def snapshot(cand: Any, adapter: Any, where: str, rels: Iterable[str] | None = None,
+                 ) -> tuple[Any, Any] | None:
+        snap_seq[0] += 1
+        target = scratch / where / str(snap_seq[0])
         try:
             spec = dataclasses.replace(
-                adapter.snapshot_spec(cand, str(scratch / where)),
-                verify_quick_check=False,
+                adapter.snapshot_spec(cand, str(target)), verify_quick_check=False,
             )
-            snap = adapter.take_snapshot(spec)
-            return snap, adapter.manifest(snap)
+            if rels is None:
+                snap = adapter.take_snapshot(spec)
+                return snap, adapter.manifest(snap)
+            snap = adapter.freeze_members(spec, rels)
+            return snap, adapter.list_chats(snap)
         except (AitopsyError, OSError, ValueError) as exc:
             summary.complete = False
             summary.issues.append(f"{cand.adapter_id}: snapshot failed ({type(exc).__name__})")
@@ -1231,167 +1886,585 @@ def _collect(
             return None
         return recs
 
-    # What each chat reads as with the exclusions in force. In hidden mode the stores are
-    # then read without them, and a chat that reads differently is isolated.
-    strict: dict[str, dict[str, str]] = {}
-    if isolated == "hidden":
-        for adapter in adapters.values():
-            adapter.set_path_filter(path_filter)
-        for _rank, cand, adapter in ready:
-            digests: dict[str, str] = {}
-            taken = snapshot(cand, adapter, "strict") if path_filter.allows(cand.path) else None
-            for ref in taken[1].chats if taken else ():
-                if str(ref.native_id).startswith("history:"):
-                    continue
-                records = records_of(adapter, taken[0], ref)
-                if records is not None:
-                    digests[str(ref.native_id)] = digest_records(records, ref)
-            strict[cand.store_id] = digests
-        for adapter in adapters.values():
-            adapter.set_path_filter(everything)
-    elif isolated == "open":
-        for adapter in adapters.values():
-            adapter.set_path_filter(everything)
-    staged = []
-    for rank, cand, adapter in ready:
-        taken = snapshot(cand, adapter, "all")
-        if taken is None:
-            continue
-        summary.stores += 1
-        unread = taken[1].unreadable
-        if unread:
-            is_opaque_pb = (
-                cand.adapter_id == "antigravity"
-                and cand.kind in ("protobuf_dir", "protobuf")
-                and all(": filesystem error (" not in str(u) for u in unread)
-            )
-            if is_opaque_pb:
-                summary.opaque_skipped += len(unread)
-                summary.issues.append(
-                    f"antigravity: {len(unread)} opaque/diagnostic protobuf blob(s) skipped"
-                )
-            else:
-                summary.unreadable += len(unread)
-                summary.complete = False
-                summary.issues.append(
-                    f"{cand.adapter_id}: {len(unread)} unreadable chat(s)"
-                )
-        staged.append((rank, cand, adapter, *taken))
-    refused: set[str] = set()
+    def strict_for(cand: Any, adapter: Any, rels: Sequence[str] | None = None,
+                   ) -> dict[str, str] | None:
+        """What each chat reads as with the exclusions in force (``None``: as read).
 
-    def read(rank: int, cand: Any, adapter: Any, snap: Any, ref: Any) -> RawConversation | None:
-        records = records_of(adapter, snap, ref)
-        if records is None:
+        In hidden mode the stores are read without them, and a chat that reads
+        differently is isolated. SQLite stores have no file-level exclusions inside the
+        DB, so when the filter admits the DB itself (or there are no exclusions at all)
+        the strict view is the full one and no second copy is made.
+        """
+        if isolated != "hidden":
             return None
+        if not has_filters or (cand.kind == "sqlite" and path_filter.allows(cand.path)):
+            return None
+        digests: dict[str, str] = {}
+        if not path_filter.allows(cand.path):
+            return digests
+        adapter.set_path_filter(path_filter)
         try:
-            raw, _model = ihelp.raw_conversation(
-                _conv_id(adapter, cand.adapter_id, ref), snap.snapshot_id, cand, ref, records,
-                config, rank, {}, [])
-        except (AitopsyError, OSError, ValueError, KeyError):
-            return None
-        if isolated == "hidden" and strict[cand.store_id].get(
-                str(ref.native_id)) != digest_records(records, ref):
-            refused.add(raw.conv_id)
-        return raw
+            taken = snapshot(cand, adapter, "strict", rels)
+            if taken is not None:
+                snap, listing = taken
+                refs = listing.chats if rels is None else listing[0]
+                if hasattr(adapter, "open_snapshot_cache"):
+                    adapter.open_snapshot_cache(snap)
+                for ref in refs:
+                    if str(ref.native_id).startswith("history:"):
+                        continue
+                    records = records_of(adapter, snap, ref)
+                    if records is not None:
+                        digests[str(ref.native_id)] = digest_records(records, ref)
+        finally:
+            if hasattr(adapter, "close_snapshot_cache"):
+                adapter.close_snapshot_cache()
+            adapter.set_path_filter(everything)  # hidden mode reads without exclusions
+            if (scratch / "strict").exists():
+                _discard(scratch / "strict")
+        return digests
 
-    def chats(manifest: Any) -> dict[str, list[Any]]:
-        """Chats grouped by workspace/project folder: copies and resumed sessions share one."""
-        groups: dict[str, list[Any]] = {}
-        for ref in manifest.chats:
-            if str(ref.native_id).startswith("history:"):
-                summary.prompt_logs += 1  # a log of prompts, not a conversation
-                continue
-            hint = str(ref.project_hint or "").strip()
-            if hint and ("/" in hint or "\\" in hint):
-                gkey = normalize_workspace_path(hint) or hint
-            else:
-                gkey = hint or str(ref.locator).strip("/").split("/", 1)[0]
-            groups.setdefault(gkey, []).append(ref)
-        return groups
-
-    # Single-pass decode: observe recurring blocks across the corpus and keep decoded raws.
+    # Pass 1: read each store once (one store at a time, cutting peak /tmp disk), decode
+    # every needed chat once, and plan its batches; raws stay in RAM up to _IN_MEM_BUDGET
+    # (128 MB) before spilling to _raw_spill/.
+    _IN_MEM_BUDGET = 128 * 1024 * 1024
     backstop = BackstopTracker()
     links: list[tuple[tuple[str, str], tuple[str, str]]] = []
     wrapper_links: list[tuple[tuple[str, str], str]] = []
     copy_links: list[tuple[tuple[str, str], tuple[str, str]]] = []
-    decoded_groups: list[tuple[Any, list[list[RawConversation]]]] = []
-    for rank, cand, adapter, snap, manifest in staged:
-        holder = type("_Issues", (), {"issues": []})()
-        for src, dst, lkind in plinks.collect_links(adapter, snap, holder):
-            links.append(((cand.adapter_id, src), (cand.adapter_id, dst)))
-            if lkind in _COPY_LINK_KINDS:
-                copy_links.append(((cand.adapter_id, src), (cand.adapter_id, dst)))
-            if lkind == "wrapper":
-                wrapper_links.append(((cand.adapter_id, src), dst))
-        if holder.issues:
-            summary.complete = False
-            summary.issues.append(f"{cand.adapter_id}: links could not be read")
-        groups = chats(manifest)
-        store_raw_groups: list[list[RawConversation]] = []
-        for refs in groups.values():
-            group_raws: list[RawConversation] = []
-            for ref in refs:
-                raw = read(rank, cand, adapter, snap, ref)
-                if raw is None:
-                    summary.unreadable += 1
-                    summary.complete = False
-                    summary.issues.append(f"{cand.adapter_id}: unreadable chat record")
-                elif not raw.turns:
-                    summary.empty += 1
-                else:
-                    backstop.observe([raw])
-                    group_raws.append(raw)
-            summary.read += len(group_raws)
-            if group_raws:
-                store_raw_groups.append(group_raws)
-        if store_raw_groups:
-            decoded_groups.append((cand, store_raw_groups))
+    batches: list[_Batch] = []
+    stores: list[StoreEntry] = []
+    ram_bytes = 0
+    use_spill = False
+    raw_spill_dir = scratch / "_raw_spill"
+    spill_seq = [0]
 
-    injected, repeated = backstop.hashes(), backstop.repeated()
-    known: dict[str, bool] = {}  # paths of tool calls already checked in this run
-    pre_san = bool(config.privacy.parameterize_hosts and config.privacy.parameterize_secrets)
-    out: list[_Conv] = []
-    for cand, store_raw_groups in decoded_groups:
-        for raws in store_raw_groups:
-            try:
-                batch = normalize_batch(
-                    raws, injected_hashes=injected, repeated_hashes=repeated,
-                    segment_turns=config.sources.segment_turns,
-                    hosts=config.privacy.parameterize_hosts,
-                    secrets=config.privacy.parameterize_secrets)
-            except (AitopsyError, ValueError) as exc:
+    def _ensure_raw_spill() -> None:
+        nonlocal use_spill
+        if use_spill:
+            return
+        use_spill = True
+        raw_spill_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(raw_spill_dir, 0o700)
+        for b in batches:
+            if isinstance(b.payload, list) and b.payload:
+                b.payload = _spill_list(b.payload)
+
+    def _spill_list(raws: list[RawConversation]) -> Path:
+        spill_seq[0] += 1
+        sp = raw_spill_dir / f"g{spill_seq[0]}.pkl"
+        with sp.open("wb") as fh:
+            pickle.dump(raws, fh, pickle.HIGHEST_PROTOCOL)
+        return sp
+
+    def _payload_of(raws: list[Any]) -> Any:
+        """A batch payload: per-chat spill files stay files; RAM raws obey the budget."""
+        nonlocal ram_bytes
+        if raws and all(isinstance(r, Path) for r in raws):
+            return tuple(raws)
+        if any(isinstance(r, Path) for r in raws):  # mixed: load the spilled ones
+            raws = [load_raws(r)[0] if isinstance(r, Path) else r for r in raws]
+        ram_bytes += sum(sum(len(t.text) for t in r.turns) + 2048 for r in raws)
+        if not use_spill and ram_bytes > _IN_MEM_BUDGET:
+            _ensure_raw_spill()
+        return _spill_list(raws) if use_spill else raws
+
+    def _drop_payload(payload: Any) -> None:
+        if isinstance(payload, Path):
+            with contextlib.suppress(OSError):
+                payload.unlink(missing_ok=True)
+        elif isinstance(payload, tuple):
+            for p in payload:
+                with contextlib.suppress(OSError):
+                    p.unlink(missing_ok=True)
+
+    def _decode_all(rank: int, cand: Any, adapter: Any, snap: Any,
+                    todo: list[tuple[int, Any, str]], strict_map: dict[str, str] | None,
+                    ) -> dict[int, tuple[ChatFacts, Any]]:
+        """Decode ``(position, ref, member)`` in parallel chunks (raws spilled per chat)."""
+        from concurrent.futures import ProcessPoolExecutor
+
+        from aitopsy import transcripts_parallel as tpar
+
+        if hasattr(adapter, "close_snapshot_cache"):
+            adapter.close_snapshot_cache()
+        _ensure_raw_spill()
+        refs = [ref for _p, ref, _m in todo]
+        chunk_sz = max(16, min(128, len(refs) // (workers * 3) or 16))
+        chunks = [(c_i, refs[pos : pos + chunk_sz])
+                  for c_i, pos in enumerate(range(0, len(refs), chunk_sz))]
+        with ProcessPoolExecutor(
+            max_workers=min(workers, len(chunks)),
+            mp_context=tpar.mp_context(),
+            initializer=tpar._init_pass1_worker,
+            initargs=(cand.adapter_id, snap, cand, rank, config, isolated, detail,
+                      has_filters, strict_map, raw_spill_dir, want_digest),
+        ) as pool:
+            results = sorted(pool.map(tpar._pass1_decode_chunk, chunks), key=lambda r: r[0])
+        flat = [item for _c, items in results for item in items]
+        out: dict[int, tuple[ChatFacts, Any]] = {}
+        for (pos, _ref, member), (facts, spill) in zip(todo, flat, strict=True):
+            facts.member = member
+            out[pos] = (facts, spill)
+        return out
+
+    def _store_sig(cand: Any, adapter: Any) -> list[Any] | None:
+        sig = _fast_store_sig(cand.path, cand.kind, admit=adapter.member_filter(cand.path))
+        newest = 0 if sig is None else (sig[3] if sig[0] == "dir" else max(sig[2], sig[4]))
+        if sig is None or started_ns - int(newest or 0) < _RECENT_NS:
+            return None  # still changing: never trusted by the next run
+        return sig
+
+    def member_links(adapter: Any, snap: Any, rel: str) -> list[list[str]]:
+        try:
+            found_links = adapter.member_links(snap, rel)
+        except (AitopsyError, OSError, ValueError, KeyError, TypeError):
+            summary.complete = False
+            summary.issues.append(f"{adapter.adapter_id}: links could not be read")
+            return []
+        return [[str(e.get("src_native_id")), str(e.get("dst_native_id")), str(e.get("kind"))]
+                for e in found_links if isinstance(e, Mapping)]
+
+    def read_store(rank: int, cand: Any, adapter: Any) -> StoreEntry | None:
+        """Pass 1 of one store; its chats' facts in manifest order and its batches."""
+        aid = cand.adapter_id
+        old = prior.get(cand.store_id)
+        if old is not None and (old.adapter_id, old.path, old.kind) != (aid, cand.path,
+                                                                       cand.kind):
+            old = None
+        member_mode = run_cache is not None and adapter.supports_member_mode(cand)
+        entry = StoreEntry(cand.store_id, aid, cand.path, cand.kind,
+                           "member" if member_mode else "whole", None)
+        snap: Any = None
+        todo: list[tuple[int, Any, str]] = []  # (position, ref, member) to decode
+        plan: list[tuple[Any, ChatFacts | None, str]] = []  # (ref, cached facts, member)
+        edges: list[list[str]] = []
+        if not member_mode:
+            sig = _store_sig(cand, adapter) if run_cache is not None else None
+            if old is not None and old.mode == "whole" and old.sig is not None \
+                    and old.sig == sig:
+                old.dirty = False
+                if run_cache is not None:
+                    run_cache.stores_reused += 1
+                return old  # unchanged: nothing is read
+            entry.sig = sig
+            strict_map = strict_for(cand, adapter)
+            taken = snapshot(cand, adapter, "all")
+            if taken is None:
+                return None
+            snap, manifest = taken
+            unread = manifest.unreadable
+            if unread:
+                is_opaque_pb = (
+                    aid == "antigravity"
+                    and cand.kind in ("protobuf_dir", "protobuf")
+                    and all(": filesystem error (" not in str(u) for u in unread)
+                )
+                if is_opaque_pb:
+                    entry.opaque += len(unread)
+                    entry.notes.append(
+                        f"antigravity: {len(unread)} opaque/diagnostic protobuf blob(s) skipped"
+                    )
+                else:
+                    summary.unreadable += len(unread)
+                    summary.complete = False
+                    summary.issues.append(f"{aid}: {len(unread)} unreadable chat(s)")
+            if hasattr(adapter, "open_snapshot_cache"):
+                adapter.open_snapshot_cache(snap)
+            holder = type("_Issues", (), {"issues": []})()
+            for src, dst, lkind in plinks.collect_links(adapter, snap, holder):
+                edges.append([src, dst, lkind])
+            if holder.issues:
                 summary.complete = False
-                summary.issues.append(f"{cand.adapter_id}: {type(exc).__name__} in a group")
+                summary.issues.append(f"{aid}: links could not be read")
+            for ref in manifest.chats:
+                if str(ref.native_id).startswith("history:"):
+                    entry.prompt_logs += 1  # a log of prompts, not a conversation
+                else:
+                    plan.append((ref, None, ""))
+        else:
+            try:
+                listing = adapter.list_members(cand.path)
+                stats = {rel: os.stat(path) for rel, path in listing}
+            except OSError as exc:
+                summary.complete = False
+                summary.issues.append(f"{aid}: snapshot failed ({type(exc).__name__})")
+                return None
+            old_members = old.members if old is not None and old.mode == "member" else {}
+            cached = {(f.member, f.native_id): f for f in old.chats} \
+                if old is not None and old.mode == "member" else {}
+            changed = [rel for rel, _p in listing
+                       if (m := old_members.get(rel)) is None or m.size < 0
+                       or (m.size, m.mtime_ns) != (stats[rel].st_size, stats[rel].st_mtime_ns)]
+            fresh_refs: dict[str, list[Any]] = {}
+            strict_map: dict[str, str] | None = None
+            if changed:
+                strict_map = strict_for(cand, adapter, changed)
+                taken = snapshot(cand, adapter, "all", changed)
+                if taken is None:
+                    return None
+                snap, (refs, unread) = taken
+                if unread:
+                    summary.unreadable += len(unread)
+                    summary.complete = False
+                    summary.issues.append(f"{aid}: {len(unread)} unreadable chat(s)")
+                for ref in refs:
+                    fresh_refs.setdefault(str(ref.locator), []).append(ref)
+                if hasattr(adapter, "open_snapshot_cache"):
+                    adapter.open_snapshot_cache(snap)
+                if run_cache is not None:
+                    run_cache.members_read += len(changed)
+            changed_set = set(changed)
+            entry.dirty = bool(changed) or len(listing) != len(old_members)
+            unique: dict[str, tuple[Any, str]] = {}
+            for rel, _p in listing:
+                st_rel = stats[rel]
+                if rel in changed_set:
+                    member_refs = fresh_refs.get(rel, [])
+                    try:
+                        after = os.stat(_p)
+                        steady = (after.st_size, after.st_mtime_ns) == (
+                            st_rel.st_size, st_rel.st_mtime_ns)
+                    except OSError:
+                        steady = False
+                    recent = started_ns - st_rel.st_mtime_ns < _RECENT_NS
+                    entry.members[rel] = MemberEntry(
+                        rel, st_rel.st_size if steady and not recent else -1,
+                        st_rel.st_mtime_ns,
+                        [[str(r.native_id), str(r.locator), r.title, r.project_hint]
+                         for r in member_refs],
+                        member_links(adapter, snap, rel),
+                    )
+                else:
+                    entry.members[rel] = old_members[rel]
+                    member_refs = [
+                        NativeChatRef(store_id=cand.store_id, snapshot_id="", native_id=n,
+                                      locator=loc, title=title, project_hint=hint)
+                        for n, loc, title, hint in old_members[rel].refs
+                    ]
+                for ref in member_refs:
+                    unique.setdefault(str(ref.native_id), (ref, rel))
+                edges.extend(entry.members[rel].links)
+            for ref, rel in sorted(unique.values(), key=lambda rr: adapter.manifest_order(rr[0])):
+                if str(ref.native_id).startswith("history:"):
+                    entry.prompt_logs += 1
+                elif rel in changed_set:
+                    plan.append((ref, None, rel))
+                elif (facts := cached.get((rel, str(ref.native_id)))) is not None:
+                    plan.append((ref, facts, rel))
+                else:
+                    raise _CacheStale  # a chat the last run never read (a copy it shadowed)
+        entry.links = edges
+        for src, dst, lkind in edges:
+            links.append(((aid, src), (aid, dst)))
+            if lkind in _COPY_LINK_KINDS:
+                copy_links.append(((aid, src), (aid, dst)))
+            if lkind == "wrapper":
+                wrapper_links.append(((aid, src), dst))
+
+        todo = [(pos, ref, member) for pos, (ref, facts, member) in enumerate(plan)
+                if facts is None]
+        decoded: dict[int, tuple[ChatFacts, Any]] = {}
+        if workers > 1 and len(todo) >= 48:
+            decoded = _decode_all(rank, cand, adapter, snap, todo, strict_map)
+        planner = BatchPlanner()
+        open_raws: dict[int, Any] = {}
+
+        def close(grp: list[int]) -> None:
+            if all(p in open_raws for p in grp):
+                batches.append(_Batch(entry, rank, grp, _payload_of(
+                    [open_raws.pop(p) for p in grp])))
+            else:  # the cache stands for the others: kept in case the batch is redone
+                batches.append(_Batch(entry, rank, grp, partial={
+                    p: open_raws.pop(p) for p in grp if p in open_raws}))
+
+        for pos, (ref, facts, member) in enumerate(plan):
+            raw: Any = None
+            if facts is None:
+                if pos in decoded:
+                    facts, raw = decoded.pop(pos)
+                else:
+                    facts, raw = decode_chat(
+                        adapter, aid, snap, cand, rank, ref, config, isolated=isolated,
+                        detail=detail, has_filters=has_filters, strict_digests=strict_map,
+                        want_digest=want_digest, member=member,
+                    )
+            entry.chats.append(facts)
+            if facts.state == "unreadable":
+                summary.unreadable += 1
+                summary.complete = False
+                summary.issues.append(f"{aid}: unreadable chat record")
                 continue
-            by_id = {r.conv_id: r for r in raws}
-            occ_by_id = {o.occurrence_id: o for o in batch.occurrences}
-            primaries = dict(getattr(batch, "primary", None) or {})
-            for conv in batch.conversations:
-                mine = [by_id[c] for c in dict.fromkeys((conv.conv_id, *conv.source_conv_ids))
-                        if c in by_id]
-                workspaces = _workspaces(mine)
-                models, missing = _models(mine)
-                natives = [(cand.adapter_id, str(r.native_id)) for r in mine if r.native_id]
-                out.append(_Conv(
-                    conv=conv, workspaces=workspaces,
-                    keys=sorted({k for k in (conv.conv_id, conv.label.project_id or "",
-                                             *conv.source_conv_ids,
-                                             *(n for _s, n in natives)) if k}),
-                    natives=natives, models=models,
-                    no_model=missing and cand.adapter_id not in _HOSTED_ONLY_STORES,
-                    marked=_marked(conv, mine),
-                    isolated=isolation_reason(
-                        conv, workspaces, matcher, path_filter,
-                        refused=any(r.conv_id in refused for r in mine),
-                        known=known, raws=mine),
-                    copy_of=conv.duplicate.lineage_of if conv.duplicate is not None else None,
-                    fork_of=conv.lineage.of if conv.lineage is not None else None,
-                    replies=_replies(conv),
-                    raws=mine,
-                    primaries=primaries,
-                    occ_by_id=occ_by_id,
-                    pre_sanitized=pre_san))
+            if facts.state != "ok":
+                continue
+            if raw is not None:
+                open_raws[pos] = raw
+            done = planner.add(pos, facts.gkey, facts.rbytes)
+            if done is not None:
+                close(done)
+        for grp in planner.finish():
+            close(grp)
+        return entry
+
+    def materialize_raws(entry: StoreEntry, rank: int, positions: Sequence[int],
+                         ) -> dict[int, RawConversation]:
+        """Read again chats the cache stands for (a batch of them must be normalized)."""
+        if not positions:
+            return {}
+        cand = next(c for _r, c, _a in ready if c.store_id == entry.store_id)
+        adapter = adapters[entry.adapter_id]
+        want = {pos: entry.chats[pos] for pos in positions}
+        rels = sorted({f.member for f in want.values()}) if entry.mode == "member" else None
+        taken = snapshot(cand, adapter, "again", rels)
+        if taken is None:
+            raise _CacheStale
+        snap, listing = taken
+        refs = listing.chats if rels is None else listing[0]
+        by_key = {(str(r.locator) if rels is not None else "", str(r.native_id)): r
+                  for r in refs}
+        out: dict[int, RawConversation] = {}
+        if hasattr(adapter, "open_snapshot_cache"):
+            adapter.open_snapshot_cache(snap)
+        try:
+            for pos, f in want.items():
+                ref = by_key.get((f.member, f.native_id))
+                if ref is None:
+                    raise _CacheStale
+                facts, raw = decode_chat(
+                    adapter, entry.adapter_id, snap, cand, rank, ref, config,
+                    isolated=isolated, detail=detail, has_filters=has_filters,
+                    strict_digests=None, want_digest=True, member=f.member,
+                )
+                if raw is None or facts.digest != f.digest:
+                    raise _CacheStale  # the source moved since this run's Pass 1
+                out[pos] = raw
+        finally:
+            if hasattr(adapter, "close_snapshot_cache"):
+                adapter.close_snapshot_cache()
+            if (scratch / "again").exists():
+                _discard(scratch / "again")
+        if run_cache is not None:
+            run_cache.reread += len(out)
+        return out
+
+    known: dict[str, bool] = {}  # paths of tool calls already checked in this run
+    try:
+        for rank, cand, adapter in ready:
+            try:
+                entry = read_store(rank, cand, adapter)
+            finally:
+                if hasattr(adapter, "close_snapshot_cache"):
+                    adapter.close_snapshot_cache()
+                if (scratch / "all").exists():
+                    _discard(scratch / "all")
+            if entry is None:
+                continue
+            stores.append(entry)
+            summary.stores += 1
+            summary.prompt_logs += entry.prompt_logs
+            summary.opaque_skipped += entry.opaque
+            summary.issues.extend(entry.notes)
+            if entry.mode == "whole" and not entry.dirty:  # reused whole: links still count
+                for src, dst, lkind in entry.links:
+                    links.append(((entry.adapter_id, src), (entry.adapter_id, dst)))
+                    if lkind in _COPY_LINK_KINDS:
+                        copy_links.append(((entry.adapter_id, src), (entry.adapter_id, dst)))
+                    if lkind == "wrapper":
+                        wrapper_links.append(((entry.adapter_id, src), dst))
+                planner = BatchPlanner()
+                for pos, f in enumerate(entry.chats):
+                    if f.state == "ok" and (done := planner.add(pos, f.gkey, f.rbytes)):
+                        batches.append(_Batch(entry, rank, done))
+                batches.extend(_Batch(entry, rank, grp) for grp in planner.finish())
+            for f in entry.chats:
+                if f.state == "ok":
+                    summary.read += 1
+                elif f.state == "empty":
+                    summary.empty += 1
+        # Every chat observed in store and manifest order, as a full read observes them.
+        for entry in stores:
+            for f in entry.chats:
+                if f.state == "ok":
+                    backstop.replay_observations(f.obs)
+        injected, repeated = backstop.hashes(), backstop.repeated()
+        refused = frozenset(f.conv_id for e in stores for f in e.chats if f.refused)
+
+        # Which batches the cache stands for, and which must be read again to normalize.
+        if run_cache is not None:
+            for b in batches:
+                b.key = _batch_key(b.store, b.members, backstop)
+                b.clean = b.key in run_cache.prior_batches
+        again: dict[str, list[_Batch]] = {}
+        for b in batches:
+            if b.clean:
+                _drop_payload(b.payload)
+                for raw_or_path in b.partial.values():
+                    _drop_payload(raw_or_path)
+                b.payload, b.partial = None, {}
+            elif b.payload is None:
+                again.setdefault(b.store.store_id, []).append(b)
+        for group in again.values():
+            entry, rank = group[0].store, group[0].rank
+            raws = materialize_raws(entry, rank, [p for b in group for p in b.members
+                                                  if p not in b.partial])
+            for b in group:
+                b.payload = _payload_of([b.partial[p] if p in b.partial else raws[p]
+                                         for p in b.members])
+                b.partial = {}
+
+        # Pass 2: normalize every batch the cache does not stand for. Spill to
+        # scratch/_spill ONLY when the corpus exceeded _IN_MEM_BUDGET or workers ran.
+        spill_dir = scratch / "_spill"
+        if use_spill:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.chmod(spill_dir, 0o700)
+        dirty = [b for b in batches if not b.clean]
+        if workers > 1 and use_spill and len(dirty) >= 4:
+            from concurrent.futures import ProcessPoolExecutor
+
+            from aitopsy import transcripts_parallel as tpar
+
+            p2_tasks: list[tuple[int, str, Any]] = []
+            for idx, b in enumerate(dirty):
+                if isinstance(b.payload, list):
+                    b.payload = _spill_list(b.payload) if b.payload else None
+                if b.payload is not None:
+                    p2_tasks.append((idx, b.store.adapter_id, b.payload))
+                b.payload = None
+            roots_strs = [str(r) for r in roots] if roots is not None else None
+            with ProcessPoolExecutor(
+                max_workers=min(workers, max(1, len(p2_tasks))),
+                mp_context=tpar.mp_context(),
+                initializer=tpar._init_pass2_worker,
+                initargs=(config, roots_strs, injected, repeated, refused, spill_dir,
+                          want_digest),
+            ) as pool:
+                p2_results = sorted(pool.map(tpar._pass2_normalize_group, p2_tasks),
+                                    key=lambda r: r[0])
+            for idx, convs_chunk, err_msg, seen_chunk in p2_results:
+                if err_msg:
+                    summary.complete = False
+                    summary.issues.append(err_msg)
+                for ws, seen_entry in seen_chunk.items():
+                    if ws in ws_seen and ws_seen[ws] != seen_entry:
+                        ws_seen[ws] = None  # two workers saw this workspace differently
+                    else:
+                        ws_seen.setdefault(ws, seen_entry)
+                dirty[idx].convs = convs_chunk
+        else:
+            conv_seq = [0]
+
+            def _spill_path(_c_i: int) -> Path:
+                conv_seq[0] += 1
+                return spill_dir / f"{conv_seq[0]}.pkl"
+
+            for b in dirty:
+                raws = load_raws(b.payload) if b.payload is not None else []
+                b.payload = None
+                if not raws:
+                    continue
+                try:
+                    nbatch = normalize_batch(
+                        raws, injected_hashes=injected, repeated_hashes=repeated,
+                        segment_turns=config.sources.segment_turns,
+                        hosts=False, secrets=False, skip_secret_scan=True)
+                except (AitopsyError, ValueError) as exc:
+                    summary.complete = False
+                    summary.issues.append(f"{b.store.adapter_id}: {type(exc).__name__} in a group")
+                    continue
+                b.convs = _convs_of_batch(
+                    nbatch, raws, b.store.adapter_id, matcher, path_filter, refused, known,
+                    ws_seen, spill=_spill_path if use_spill else None, want_key=want_digest,
+                )
+        out: list[_Conv] = []
+        for b in batches:
+            if b.clean:
+                assert run_cache is not None
+                facts_list = run_cache.cache.batch(b.key)
+                if facts_list is None:
+                    raise _CacheStale
+                b.convs = [_conv_from_facts(f, path_filter, known, ws_seen) for f in facts_list]
+            for item in b.convs:
+                item.batch_key = b.key
+            out.extend(b.convs)
+            if run_cache is not None:
+                run_cache.batches[b.key] = None if b.clean else [_conv_facts(i) for i in b.convs]
+    finally:
+        for b in batches:
+            _drop_payload(b.payload)
+            for raw_or_path in b.partial.values():
+                _drop_payload(raw_or_path)
+        for adapter in adapters.values():
+            if hasattr(adapter, "close_snapshot_cache"):
+                adapter.close_snapshot_cache()
+    if run_cache is not None:
+        run_cache.stores = stores
+        by_key = {b.key: b for b in batches if b.clean}
+
+        def materialize(keys: set[str]) -> None:
+            """Normalize again the clean batches ``keys`` and attach their payloads."""
+            groups: dict[str, list[_Batch]] = {}
+            for key in keys:
+                if key in by_key:
+                    groups.setdefault(by_key[key].store.store_id, []).append(by_key[key])
+            for group in groups.values():
+                entry, rank = group[0].store, group[0].rank
+                raws_by_pos = materialize_raws(entry, rank, [p for b in group for p in b.members])
+                for b in group:
+                    raws = [raws_by_pos[p] for p in b.members]
+                    nbatch = normalize_batch(
+                        raws, injected_hashes=injected, repeated_hashes=repeated,
+                        segment_turns=config.sources.segment_turns,
+                        hosts=False, secrets=False, skip_secret_scan=True)
+                    fresh = {c.conv_id: c for c in _convs_of_batch(
+                        nbatch, raws, entry.adapter_id, matcher, path_filter, refused, {}, {})}
+                    if set(fresh) != {c.conv_id for c in b.convs}:
+                        raise _CacheStale
+                    for item in b.convs:
+                        new = fresh[item.conv_id]
+                        item.conv, item.raws = new.conv, new.raws
+                        item.primaries, item.occ_by_id = new.primaries, new.occ_by_id
+
+        run_cache.materialize = materialize
+    if (scratch / "all").exists():
+        _discard(scratch / "all")
     return out, links, wrapper_links, copy_links
+
+
+
+
+def _machine_label_ok(cand: str) -> bool:
+    if (
+        not _SAFE_MACHINE_LABEL_RE.fullmatch(cand)
+        or cand.isdigit()
+        or _DASHED_IPV4_RE.fullmatch(cand)
+        or _WIN_RESERVED.match(cand)
+    ):
+        return False
+    try:
+        san = sanitize(cand, hosts=True, secrets=True).text
+        return san == cand and not residual_findings(cand, hosts=True, secrets=True)
+    except PolicyBlockedError:
+        return False
+
+
+def resolve_machine_label(machine: str | None) -> str:
+    """Validate an explicit ``machine`` label or derive a clean default from the hostname."""
+    if machine is not None:
+        raw_machine = machine.strip()
+        if not _machine_label_ok(raw_machine):
+            raise UsageError(
+                "machine must be a plain portable label (letters, digits, _ or -; "
+                "no paths, dots, IPs, FQDNs, secrets, or reserved device names)"
+            )
+        return raw_machine
+    short_host = (socket.gethostname() or "").strip().split(".", 1)[0]
+    cand_machine = re.sub(r"[^A-Za-z0-9_-]+", "-", short_host).strip("-_")[:48]
+    return cand_machine if _machine_label_ok(cand_machine) else "machine"
 
 
 def export_transcripts(
@@ -1399,9 +2472,19 @@ def export_transcripts(
     hide_list: Path | None = None, time_zone: str | None = None, machine: str | None = None,
     sources: Sequence[str] = SOURCES, isolated: str | None = None,
     unknown_workspace: str | None = None, tool_paths: str | None = None,
-    detail: str | None = None,
+    detail: str | None = None, explain: bool = False, force: bool = False,
+    cache_dir: Path | None = None, require_warm: bool = False,
 ) -> dict[str, Any]:
-    """Write the conversations of ``sources`` below ``out_dir``, replacing what is there."""
+    """Write the conversations of ``sources`` below ``out_dir``, replacing what is there.
+
+    With ``cache_dir`` the run keeps what it learned below ``cache_dir/transcripts/`` and
+    the next run re-reads and rebuilds only what changed (see
+    :mod:`aitopsy.transcripts_cache`); its output is the same as without it. With
+    ``require_warm`` a run that could not use that cache (none yet, the rules or the code
+    changed, the last run was incomplete) or that finds another run writing does nothing
+    and returns ``{"skipped": "cold" | "busy", ...}``. Every result carries
+    ``generations`` (the published ``open``/``hidden`` generation, ``None`` when empty).
+    """
     from aitopsy.sources import discover_all
 
     tcfg = config.transcripts
@@ -1440,38 +2523,24 @@ def export_transcripts(
             f"unknown source adapter(s): {', '.join(unknown_sources)} "
             f"(available: {', '.join(sorted(known_sources))})"
         )
-    def _machine_label_ok(cand: str) -> bool:
-        if (
-            not _SAFE_MACHINE_LABEL_RE.fullmatch(cand)
-            or cand.isdigit()
-            or _DASHED_IPV4_RE.fullmatch(cand)
-            or _WIN_RESERVED.match(cand)
-        ):
-            return False
-        try:
-            san = sanitize(cand, hosts=True, secrets=True).text
-            return san == cand and not residual_findings(cand, hosts=True, secrets=True)
-        except PolicyBlockedError:
-            return False
-
-    if machine is not None:
-        raw_machine = machine.strip()
-        if not _machine_label_ok(raw_machine):
-            raise UsageError(
-                "machine must be a plain portable label (letters, digits, _ or -; "
-                "no paths, dots, IPs, FQDNs, secrets, or reserved device names)"
-            )
-        machine = raw_machine
-    else:
-        short_host = (socket.gethostname() or "").strip().split(".", 1)[0]
-        cand_machine = re.sub(r"[^A-Za-z0-9_-]+", "-", short_host).strip("-_")[:48]
-        machine = cand_machine if _machine_label_ok(cand_machine) else "machine"
+    machine = resolve_machine_label(machine)
     out_dir = out_dir.expanduser()
     zone, zone_name = zone_for(time_zone)
     if hide_list is not None:
         read_hide_list(hide_list, required=True)  # fail before anything is touched
+    if require_warm and cache_dir is None:
+        raise UsageError("require_warm needs a cache_dir")
+    if require_warm and not cache_file(cache_dir, out_dir, machine).is_file():
+        return _skipped("cold", out_dir, machine)  # never even takes the lock
     out_dir.mkdir(parents=True, exist_ok=True)
-    with run_lock(out_dir, machine):
+    try:
+        lock = run_lock(out_dir, machine)
+        lock.__enter__()
+    except RetryableError:
+        if require_warm:
+            return _skipped("busy", out_dir, machine)
+        raise
+    try:
         # Read under the lock: the rules a run applies are those in force when it writes.
         file_rules = (
             read_hide_list(hide_list, required=True)
@@ -1480,191 +2549,955 @@ def export_transcripts(
         )
         rules = merge_hide_rules(file_rules, tcfg)
         return _export(
-            config, out_dir, roots, rules, zone, zone_name, machine, sources, policy, eff_detail
+            config, out_dir, roots, rules, zone, zone_name, machine, sources, policy, eff_detail,
+            explain=explain, force=force, time_zone_arg=time_zone, cache_dir=cache_dir,
+            require_warm=require_warm,
         )
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _skipped(reason: str, out_dir: Path, machine: str) -> dict[str, Any]:
+    """What a ``require_warm`` run returns when it does nothing."""
+    return {"skipped": reason, "complete": False, "out": str(out_dir), "machine": machine,
+            "generations": {OPEN: None, HIDDEN: None}}
+
+
+def _fast_store_sig(
+    path_str: str, kind: str, *, admit: Callable[[str], bool] | None = None
+) -> list[Any] | None:
+    """Fast stat-only signature for a discovered store (SQLite+WAL or directory tree)."""
+    p = Path(path_str)
+    try:
+        if kind == "sqlite" or p.is_file():
+            st = p.stat()
+            wal = p.with_name(p.name + "-wal")
+            wst = wal.stat() if wal.exists() else None
+            return [
+                "file",
+                st.st_size,
+                st.st_mtime_ns,
+                wst.st_size if wst else 0,
+                wst.st_mtime_ns if wst else 0,
+            ]
+        if p.is_dir():
+            count = 0
+            total_size = 0
+            max_mtime = 0
+            stack: list[tuple[str, str]] = [(str(p), "")]
+            while stack:
+                dirpath, prefix = stack.pop()
+                with os.scandir(dirpath) as it:
+                    for entry in it:
+                        rel = prefix + entry.name
+                        if admit is not None and not admit(rel):
+                            continue
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, rel + "/"))
+                        elif entry.is_file(follow_symlinks=False):
+                            fst = entry.stat(follow_symlinks=False)
+                            count += 1
+                            total_size += fst.st_size
+                            if fst.st_mtime_ns > max_mtime:
+                                max_mtime = fst.st_mtime_ns
+            return ["dir", count, total_size, max_mtime]
+    except OSError:
+        return None
+    return None
+
+
+def _code_policy_sig() -> str:
+    """Stat digest of every Python module under ``aitopsy`` so any rule/adapter edit busts cache."""
+    pkg_root = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    rows: list[tuple[str, int, int]] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(pkg_root):
+            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            for fn in sorted(filenames):
+                if not fn.endswith(".py"):
+                    continue
+                fp = Path(dirpath) / fn
+                try:
+                    st = fp.stat()
+                    rows.append((fp.relative_to(pkg_root).as_posix(), st.st_size, st.st_mtime_ns))
+                except OSError:
+                    rows.append((fp.relative_to(pkg_root).as_posix(), -1, -1))
+    except OSError:
+        return ""
+    rows.sort()
+    for rel, sz, mt in rows:
+        h.update(f"{rel}:{sz}:{mt}\n".encode())
+    return h.hexdigest()[:32]
+
+
+def _lane_md_stats(root: Path) -> list[list[Any]] | None:
+    """Sorted ``[rel_posix, size, mtime_ns]`` for every non-telemetry file below ``root``."""
+    if not root.exists():
+        return []
+    if not root.is_dir() or root.is_symlink():
+        return None
+    rows: list[list[Any]] = []
+    try:
+        for folder, _dirs, names in os.walk(root, followlinks=False):
+            here = Path(folder)
+            for name in names:
+                if here == root and name in _TELEMETRY_INTERNAL:
+                    continue
+                path = here / name
+                if path.is_symlink():
+                    return None
+                st = path.stat()
+                rows.append([path.relative_to(root).as_posix(), st.st_size, st.st_mtime_ns])
+    except OSError:
+        return None
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+def _workspace_policy_state(workspaces: Iterable[str]) -> dict[str, list[Any]]:
+    """Snapshot marker + git identity for observed workspaces so policy changes bust fast-path."""
+    cache: dict[str, bool] = {}
+    return {ws: _workspace_state_entry(ws, cache) for ws in sorted(set(workspaces))}
+
+
+def _fast_mirror_fingerprint(
+    config: AitopsyConfig,
+    roots: Sequence[Path] | None,
+    rules: HideRules,
+    zone_name: str,
+    machine: str,
+    sources: Sequence[str],
+    policy: IsolationPolicy,
+    detail: str,
+) -> tuple[str, list[dict[str, Any]] | None]:
+    """Compute a deterministic config + store-stat fingerprint for incremental fast-path."""
+    from aitopsy.pipeline.ingest import discovery_roots
+    from aitopsy.sources import discover_all
+
+    adapters = {k: v for k, v in discover_all().items() if k in sources}
+    found = discovery_roots(config, roots)
+    path_filter = configured_filter(found, config)
+    everything = PathFilter(
+        include=path_filter.include, restricted=None, anchors=path_filter.anchors
+    )
+    report = scan(
+        found,
+        adapters.values(),
+        config=config,
+        path_filter=everything if policy.isolated in ("hidden", "open") else None,
+    )
+    if report.truncated or report.issues:
+        return "", None
+    store_sigs: list[dict[str, Any]] = []
+    for cand in report.candidates:
+        if cand.status is StoreStatus.EMPTY:
+            continue
+        if (
+            cand.adapter_id == "antigravity"
+            and cand.kind in ("protobuf_dir", "protobuf")
+            and cand.status is StoreStatus.DETECTED_UNSUPPORTED
+        ):
+            continue
+        if cand.status is not StoreStatus.READY:
+            return "", None
+        ad_obj = adapters.get(cand.adapter_id)
+        admit = ad_obj.member_filter(cand.path) if ad_obj is not None else None
+        sig = _fast_store_sig(cand.path, cand.kind, admit=admit)
+        if sig is None:
+            return "", None
+        store_sigs.append({
+            "adapter_id": cand.adapter_id,
+            "path": cand.path,
+            "kind": cand.kind,
+            "sig": sig,
+        })
+    store_sigs.sort(key=lambda s: (s["adapter_id"], s["path"]))
+    cfg = _rules_blob(config, path_filter, rules, zone_name, machine, sources, policy, detail)
+    cfg_blob = json.dumps({**cfg, "stores": store_sigs}, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(cfg_blob).hexdigest(), store_sigs
+
+
+def _rules_blob(
+    config: AitopsyConfig, path_filter: PathFilter, rules: HideRules, zone_name: str,
+    machine: str, sources: Sequence[str], policy: IsolationPolicy, detail: str,
+) -> dict[str, Any]:
+    """Everything a run's decisions depend on besides the stores themselves."""
+    return {
+        "v": 2,
+        "version": __version__,
+        "code_sig": _code_policy_sig(),
+        "machine": machine,
+        "zone": zone_name,
+        "detail": detail,
+        "sources": sorted(sources),
+        "isolated": policy.isolated,
+        "unknown_workspace": policy.unknown_workspace,
+        "tool_paths": policy.tool_paths,
+        "rules_patterns": list(rules.patterns),
+        "rules_models": list(rules.models),
+        "rules_sources": list(rules.sources),
+        "include": list(path_filter.include),
+        "exclude": list(config.sources.exclude),
+        "restricted_terms": list(config.privacy.restricted_terms),
+        "param_hosts": config.privacy.parameterize_hosts,
+        "param_secrets": config.privacy.parameterize_secrets,
+        "disabled_rules": sorted(config.privacy.disabled_rules),
+        "scrub_hidden": config.transcripts.scrub_hidden,
+        "segment_turns": config.sources.segment_turns,
+    }
+
+
+def _rules_fingerprint(
+    config: AitopsyConfig, roots: Sequence[Path] | None, rules: HideRules, zone_name: str,
+    machine: str, sources: Sequence[str], policy: IsolationPolicy, detail: str,
+) -> str:
+    """:func:`_rules_blob` digest, plus what the transcripts cache itself depends on.
+
+    Cheap (no store is scanned): ``hook mirror --require-warm`` decides on it.
+    """
+    from aitopsy.pipeline.incremental import NORMALIZE_VERSION
+    from aitopsy.pipeline.ingest import discovery_roots
+    from aitopsy.transcripts_cache import CACHE_VERSION
+
+    path_filter = configured_filter(discovery_roots(config, roots), config)
+    blob = _rules_blob(config, path_filter, rules, zone_name, machine, sources, policy, detail)
+    blob.update(cache=CACHE_VERSION, normalize=NORMALIZE_VERSION,
+                roots=[str(r) for r in roots] if roots is not None else None)
+    return hashlib.sha256(json.dumps(blob, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _try_fast_mirror_hit(
+    out_dir: Path,
+    machine: str,
+    fingerprint: str,
+    *,
+    detail: str,
+    zone_name: str,
+    payload: Any = None,
+    from_cache: bool = False,
+) -> dict[str, Any] | None:
+    """Return cached summary immediately when every store, policy state & output file matches.
+
+    The signature is ``payload`` (``from_cache``: kept in the transcripts cache) or the
+    legacy ``.transcripts-sig.<machine>.json`` of the output folder.
+    """
+    if not fingerprint:
+        return None
+    if from_cache:
+        cached = payload
+    else:
+        sig_path = out_dir / f".transcripts-sig.{machine}.json"
+        if not sig_path.is_file() or sig_path.is_symlink():
+            return None
+        try:
+            cached = json.loads(sig_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if not isinstance(cached, dict) or cached.get("fingerprint") != fingerprint:
+        return None
+    ws_state = cached.get("workspace_state")
+    if not isinstance(ws_state, dict):
+        return None
+    if _workspace_policy_state(ws_state.keys()) != ws_state:
+        return None
+    open_root, hidden_root = out_dir / OPEN / machine, out_dir / HIDDEN / machine
+    gen_open = cached.get("gen_open")
+    gen_hidden = cached.get("gen_hidden")
+    if cached.get("open_count", 0) > 0:
+        if not isinstance(gen_open, str) or not generation_is_current(
+            open_root, gen_open, lane=OPEN, machine=machine, detail=detail, zone_name=zone_name
+        ):
+            return None
+    elif open_root.exists():
+        return None
+    if cached.get("hidden_count", 0) > 0:
+        if not isinstance(gen_hidden, str) or not generation_is_current(
+            hidden_root, gen_hidden, lane=HIDDEN, machine=machine, detail=detail,
+            zone_name=zone_name,
+        ):
+            return None
+    elif hidden_root.exists():
+        return None
+    cached_open_md = cached.get("open_md_stats")
+    cached_hidden_md = cached.get("hidden_md_stats")
+    if not isinstance(cached_open_md, list) or not isinstance(cached_hidden_md, list):
+        return None
+    if _lane_md_stats(open_root) != cached_open_md:
+        return None
+    if _lane_md_stats(hidden_root) != cached_hidden_md:
+        return None
+    res = cached.get("result")
+    if not isinstance(res, dict):
+        return None
+    out = dict(res)
+    out["written"] = {OPEN: 0, HIDDEN: 0}
+    out["removed"] = 0
+    out["unchanged"] = int(cached.get("total_files", 0))
+    out["fast_path"] = True
+    out["generations"] = {
+        OPEN: gen_open if cached.get("open_count", 0) > 0 else None,
+        HIDDEN: gen_hidden if cached.get("hidden_count", 0) > 0 else None,
+    }
+    return out
+
+
+@dataclass(slots=True)
+class _BuildEnv:
+    """What every file of one run is built with."""
+
+    zone: tzinfo
+    zone_name: str
+    machine: str
+    detail: str
+    rules: HideRules
+    policy: IsolationPolicy
+    scrub_hidden: bool
+    hidden_hosts: bool
+    hidden_secrets: bool
+    disabled_rules: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class _BuildSink:
+    """Where built (or reused) files go, and what the run counts about them."""
+
+    stage_md: dict[str, Path]
+    writers: dict[str, Any]
+    explain: bool = False
+    md_digests: dict[str, dict[str, bytes]] = field(
+        default_factory=lambda: {OPEN: {}, HIDDEN: {}})
+    file_metas: list[_FileMeta] = field(default_factory=list)
+    duplicates: int = 0
+    empty: int = 0
+    undated: int = 0
+    excluded: Counter[str] = field(default_factory=Counter)
+    hidden: Counter[str] = field(default_factory=Counter)
+    explain_rows: dict[str, list[dict[str, str]]] = field(
+        default_factory=lambda: {OPEN: [], HIDDEN: [], "not_written": []})
+    records: list[tuple[str, str, str, dict[str, Any]]] | None = None  # to cache
+    emitted: set[tuple[str, str]] = field(default_factory=set)
+    reused: dict[str, set[str]] = field(default_factory=lambda: {OPEN: set(), HIDDEN: set()})
+    built: int = 0
+
+
+def _attempt(
+    item: _Conv, variant: str, env: _BuildEnv, sink: _BuildSink,
+    lookup: Callable[[_Conv, str], dict[str, Any] | None] | None,
+    hydrate: Callable[[_Conv], None],
+) -> dict[str, Any]:
+    """The file of ``item`` in ``variant`` (``open``, ``hidden`` or ``mask``: hidden after
+    a copy failed open masking): ``{"kind": "empty" | "mask" | "file", ...}``.
+
+    A record ``lookup`` finds was built by an earlier run from the same inputs; otherwise
+    the file is built now (the record then holds it under ``"_built"``).
+    """
+    if lookup is not None:
+        found = lookup(item, variant)
+        if found is not None:
+            if sink.records is not None:
+                sink.records.append((item.conv_id, variant, item.conv_key, found))
+            return found
+    hydrate(item)
+    if variant == "mask":
+        built, _ = _build(
+            item, HIDDEN, env.zone, env.zone_name, env.machine, detail=env.detail,
+            scrub_hidden=False, hidden_hosts=False, hidden_secrets=False,
+            disabled_rules=env.disabled_rules,
+        )
+        mask_err = False
+    else:
+        built, mask_err = _build(
+            item, variant, env.zone, env.zone_name, env.machine, detail=env.detail,
+            scrub_hidden=env.scrub_hidden, hidden_hosts=env.hidden_hosts,
+            hidden_secrets=env.hidden_secrets, disabled_rules=env.disabled_rules,
+        )
+    sink.built += 1
+    if mask_err:
+        rec: dict[str, Any] = {"kind": "mask"}
+    elif built is None:
+        rec = {"kind": "empty"}
+    else:
+        rec = {"kind": "file", "_built": built}
+    if sink.records is not None and item.conv_key:
+        sink.records.append((item.conv_id, variant, item.conv_key, rec))
+    return rec
+
+
+def _emit(item: _Conv, variant: str, rec: dict[str, Any], why: str, sink: _BuildSink) -> None:
+    """Stage one file (or take it unchanged from the mirror) and account for it."""
+    built: _File | None = rec.pop("_built", None)
+    if built is not None:
+        lane, rel = built.lane, built.rel
+        sink.md_digests[lane][rel] = _write_staged_md(sink.stage_md[lane], rel, built.text)
+        sink.writers[lane].add(built.telemetry)
+        cid = built.telemetry.conv_id
+        rec.update(
+            lane=lane, rel=rel, cid=cid, md=sink.md_digests[lane][rel].hex(),
+            item=sink.writers[lane].item_digests[cid], events=len(built.telemetry.events),
+            project=built.project, harness=built.harness, delegated=built.delegated,
+            excerpt=built.excerpt, days={d: list(v) for d, v in built.days.items()},
+        )
+        days: Mapping[str, tuple[str, int]] = built.days
+    else:
+        lane, rel = rec["lane"], rec["rel"]
+        sink.md_digests[lane][rel] = bytes.fromhex(rec["md"])
+        sink.writers[lane].keep(rec["cid"], rel, rec["item"], int(rec["events"]))
+        sink.reused[lane].add(rel)
+        days = {d: (str(v[0]), int(v[1])) for d, v in rec["days"].items()}
+    if lane == HIDDEN:
+        sink.hidden[why] += 1
+    if sink.explain and len(sink.explain_rows[lane]) < 50:
+        sink.explain_rows[lane].append({
+            "conv_id": rec["cid"], "reason": why if lane == HIDDEN else "open",
+            "harness": rec["harness"],
+        })
+    if not days:
+        sink.undated += 1
+    sink.file_metas.append(_FileMeta(
+        lane=lane, rel=rel, project=rec["project"], harness=rec["harness"],
+        delegated=bool(rec["delegated"]), excerpt=rec["excerpt"], days=dict(days),
+    ))
+    sink.emitted.add((item.conv_id, variant))
+
+
+def _build_group(
+    items: Sequence[_Conv], env: _BuildEnv, sink: _BuildSink, *,
+    lookup: Callable[[_Conv, str], dict[str, Any] | None] | None,
+    hydrate: Callable[[_Conv], None], release: Callable[[_Conv], None],
+) -> None:
+    """Build one copy group: a copy whose ``open/`` masking fails sends every open copy
+    of the group to ``hidden/`` (``masking``), built again without hidden scrubbing."""
+    tentative: list[tuple[_Conv, str, str, dict[str, Any]]] = []
+    mask_failed = False
+    for item in items:
+        if item.copy_of is not None:
+            sink.duplicates += 1
+            release(item)
+            continue
+        lane, why = place(item, env.rules, env.policy)
+        if lane is None:
+            sink.excluded[why] += 1
+            if sink.explain and len(sink.explain_rows["not_written"]) < 50:
+                sink.explain_rows["not_written"].append({
+                    "conv_id": item.conv_id or (item.conv.conv_id if item.conv else ""),
+                    "reason": why or "open",
+                    "harness": item.natives[0][0] if item.natives else "unknown",
+                })
+            release(item)
+            continue
+        rec = _attempt(item, lane, env, sink, lookup, hydrate)
+        if rec["kind"] == "mask":
+            item.mask_failed = True
+            mask_failed = True
+            tentative.append((item, lane, why, rec))
+        elif rec["kind"] == "empty":
+            sink.empty += 1
+            release(item)
+        else:
+            tentative.append((item, lane, why, rec))
+    for item, lane, why, rec in tentative:
+        variant = lane
+        if lane == OPEN and (mask_failed or item.mask_failed):
+            rec = _attempt(item, "mask", env, sink, lookup, hydrate)
+            if rec["kind"] != "file":
+                sink.empty += 1
+                release(item)
+                continue
+            variant, why = "mask", H_MASK
+        _emit(item, variant, rec, why, sink)
+        release(item)
 
 
 def _export(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
             rules: HideRules, zone: tzinfo, zone_name: str, machine: str,
             sources: Sequence[str], policy: IsolationPolicy,
-            detail: str = "prose") -> dict[str, Any]:
+            detail: str = "prose", *, explain: bool = False,
+            force: bool = False, time_zone_arg: str | None = None,
+            cache_dir: Path | None = None, require_warm: bool = False) -> dict[str, Any]:
+    import sqlite3
+
+    from aitopsy.telemetry_incremental import SeedMismatchError
+
+    git_identity.cache_clear()  # a checkout may have moved since an earlier run here
+    sig_ok = (
+        sanitize is _DEFAULT_SANITIZE
+        and _telem_mod.sanitize is _telem_mod._DEFAULT_SANITIZE
+    )
+    cache: TranscriptCache | None = None
+    rules_fp = ""
+    if cache_dir is not None and sig_ok:
+        rules_fp = _rules_fingerprint(config, roots, rules, zone_name, machine, sources, policy,
+                                      detail)
+        cache = _open_cache(cache_file(cache_dir, out_dir, machine))
+    warm = cache is not None and cache.is_warm(rules_fp)
+    if require_warm and not warm:
+        if cache is not None:
+            cache.close()
+        return _skipped("cold", out_dir, machine)
+    try:
+        fast_fp = ""
+        if sig_ok:
+            fast_fp, _ = _fast_mirror_fingerprint(
+                config, roots, rules, zone_name, machine, sources, policy, detail
+            )
+            if not explain and not force:
+                fast_hit = _try_fast_mirror_hit(
+                    out_dir, machine, fast_fp, detail=detail, zone_name=zone_name,
+                    payload=cache.json_meta("fast_sig") if warm and cache is not None else None,
+                    from_cache=cache is not None,
+                )
+                if fast_hit is not None:
+                    return fast_hit
+        if cache is None:
+            return _export_run(
+                config, out_dir, roots, rules, zone, zone_name, machine, sources, policy,
+                detail, explain=explain, time_zone_arg=time_zone_arg, sig_ok=sig_ok,
+                fast_fp=fast_fp, run_cache=None, rules_fp=rules_fp,
+            )
+        prior: tuple[Any, ...] = ({}, set(), {})
+        if warm and not force and _prior_lanes_intact(
+                cache, out_dir, machine, detail=detail, zone_name=zone_name):
+            try:
+                prior = (cache.load_stores(), cache.batch_keys(), cache.load_outputs())
+            except (sqlite3.Error, ValueError, KeyError, TypeError, struct.error):
+                prior = ({}, set(), {})
+        if require_warm and not prior[0]:
+            return _skipped("cold", out_dir, machine)  # the mirror moved: no full run here
+        cache.invalidate()  # until this run completes, the mirror may disagree with it
+        with contextlib.suppress(OSError):  # the signature now lives in the cache
+            (out_dir / f".transcripts-sig.{machine}.json").unlink(missing_ok=True)
+        for attempt in range(2):
+            run_cache = _RunCache(cache, *prior, time.time_ns())
+            try:
+                return _export_run(
+                    config, out_dir, roots, rules, zone, zone_name, machine, sources, policy,
+                    detail, explain=explain, time_zone_arg=time_zone_arg, sig_ok=sig_ok,
+                    fast_fp=fast_fp, run_cache=run_cache, rules_fp=rules_fp,
+                )
+            except _CacheStale:
+                # A source moved while it was being read: the mirror is untouched. Try
+                # once more, then decide everything again from the stores.
+                if attempt == 0 and prior[0]:
+                    continue
+                if require_warm:
+                    cache.revalidate()
+                    return _skipped("busy", out_dir, machine)
+            except SeedMismatchError:
+                if require_warm:
+                    return _skipped("cold", out_dir, machine)
+            break
+        return _export_run(
+            config, out_dir, roots, rules, zone, zone_name, machine, sources, policy,
+            detail, explain=explain, time_zone_arg=time_zone_arg, sig_ok=sig_ok,
+            fast_fp=fast_fp, run_cache=_RunCache(cache, {}, set(), {}, time.time_ns()),
+            rules_fp=rules_fp,
+        )
+    finally:
+        if cache is not None:
+            cache.close()
+
+
+def _open_cache(path: Path) -> TranscriptCache | None:
+    """The transcripts cache at ``path``; an unreadable one is replaced by a new one."""
+    import sqlite3
+
+    for _ in range(2):
+        try:
+            cache = TranscriptCache(path)
+            cache.meta()
+            return cache
+        except sqlite3.DatabaseError:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        except (OSError, sqlite3.Error):
+            return None
+    return None
+
+
+def _prior_lanes_intact(cache: TranscriptCache, out_dir: Path, machine: str, *,
+                        detail: str, zone_name: str) -> bool:
+    """The mirror still holds exactly what the cached run published (else go cold)."""
+    meta = cache.meta()
+    stats = cache.json_meta("md_stats")
+    if not isinstance(stats, dict):
+        return False
+    for lane in (OPEN, HIDDEN):
+        root = out_dir / lane / machine
+        gen = meta.get(f"gen_{lane}") or ""
+        if gen:
+            if not generation_is_current(root, gen, lane=lane, machine=machine, detail=detail,
+                                         zone_name=zone_name):
+                return False
+        elif (root / TELEMETRY_DB_NAME).exists() or (root / TELEMETRY_MANIFEST_NAME).exists():
+            return False
+        if _lane_md_stats(root) != stats.get(lane):
+            return False
+    return True
+
+
+def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
+                rules: HideRules, zone: tzinfo, zone_name: str, machine: str,
+                sources: Sequence[str], policy: IsolationPolicy, detail: str, *,
+                explain: bool, time_zone_arg: str | None, sig_ok: bool, fast_fp: str,
+                run_cache: _RunCache | None, rules_fp: str) -> dict[str, Any]:
+    from concurrent.futures import ProcessPoolExecutor
+
+    from aitopsy import transcripts_parallel as tpar
+    from aitopsy.telemetry_incremental import SeededTelemetryWriter
+
+    eff_workers = (
+        tpar.resolve_workers(getattr(config.transcripts, "workers", 0))
+        if sig_ok
+        else 1
+    )
+    disabled_rules = tuple(sorted(set(getattr(config.privacy, "disabled_rules", ()) or ())))
+    scrub_hidden = bool(getattr(config.transcripts, "scrub_hidden", True))
+    hidden_hosts = bool(config.privacy.parameterize_hosts)
+    hidden_secrets = bool(config.privacy.parameterize_secrets)
+    env = _BuildEnv(zone, zone_name, machine, detail, rules, policy, scrub_hidden,
+                    hidden_hosts, hidden_secrets, disabled_rules)
+    open_root, hidden_root = out_dir / OPEN / machine, out_dir / HIDDEN / machine
+    seeded = {
+        lane: run_cache is not None and bool(run_cache.prior)
+        and bool(run_cache.cache.meta().get(f"gen_{lane}"))
+        for lane in (OPEN, HIDDEN)
+    }
+
     summary = Summary()
     scratch = Path(tempfile.mkdtemp(prefix="aitopsy-transcripts-"))
     discarded = False
+    stage_dir: Path | None = None
+    writers: dict[str, StreamingTelemetryWriter] = {}
+    observed_workspaces: set[str] = set()
+    placed_state: dict[str, list[Any] | None] = {}  # what placement saw, per workspace
+    sink: _BuildSink | None = None
     try:
         convs, links, wrapper_links, copy_links = _collect(
-            config, roots, sources, scratch, summary, policy.isolated
+            config, roots, sources, scratch, summary, policy.isolated,
+            detail=detail, workers=eff_workers, ws_seen=placed_state, run_cache=run_cache,
         )
-    finally:
-        discarded = _discard(scratch)
-        if not discarded:
-            sys.stderr.write(f"aitopsy: temporary copies of the stores remain in {scratch}\n")
-    if not discarded:
-        summary.issues.append("temporary copies of the stores could not be deleted")
-    for item in convs:
-        item.listed = _listed(item, rules)
-    # A listed session hides its sub-agents even when it can no longer be read itself.
-    named = {key for pair in links for key in pair
-             if any(fnmatch.fnmatchcase(key[1], p) for p in rules.patterns)}
-    related = {key for pair in links if named.intersection(pair) for key in pair}
-    for item in convs:
-        item.listed = item.listed or bool(related.intersection(item.natives))
-    copy_groups = _spread(convs, links, wrapper_links, copy_links, policy)
-
-    # First build pass: resolve OPEN masking convergence and propagate H_MASK across copies/forks.
-    tentative: dict[int, tuple[str, str, _File | None]] = {}
-    for idx, item in enumerate(convs):
-        if item.copy_of is not None:
-            summary.duplicates += 1
-            continue
-        lane, why = place(item, rules, policy)
-        if lane is None:
-            summary.excluded[why] += 1
-            continue
-        built, mask_err = _build(item, lane, zone, zone_name, machine, detail=detail)
-        if mask_err:
-            item.mask_failed = True
-            tentative[idx] = (OPEN, why, None)
-        elif built is None:
-            summary.empty += 1
-        else:
-            tentative[idx] = (lane, why, built)
-
-    for group in copy_groups:
-        if any(convs[i].mask_failed for i in group):
-            for i in group:
-                convs[i].mask_failed = True
-
-    files: list[_File] = []
-    for idx, (lane, why, built) in sorted(tentative.items()):
-        item = convs[idx]
-        if lane == OPEN and item.mask_failed:
-            rebuilt, _ = _build(item, HIDDEN, zone, zone_name, machine, detail=detail)
-            if rebuilt is None:
-                summary.empty += 1
-                continue
-            built = rebuilt
-            why = H_MASK
-        assert built is not None
-        if built.lane == HIDDEN:
-            summary.hidden[why] += 1
-        if not built.days:
-            summary.undated += 1
-        files.append(built)
-
-    wanted: dict[str, dict[str, str]] = {OPEN: {}, HIDDEN: {}}
-    telem_items: dict[str, list[ConversationTelemetry]] = {OPEN: [], HIDDEN: []}
-    for built in files:
-        wanted[built.lane][built.rel] = built.text
-        telem_items[built.lane].append(built.telemetry)
-    days = 0
-    for lane in (OPEN, HIDDEN):
-        day_files = _day_files(files, lane, machine, zone_name)
-        wanted[lane].update(day_files)
-        days += len(day_files) if lane == OPEN else 0
-
-    open_root, hidden_root = out_dir / OPEN / machine, out_dir / HIDDEN / machine
-    frozen = not summary.complete
-    gen_open, md_dig_open = compute_generation_digest(
-        lane=OPEN, machine=machine, detail=detail, zone_name=zone_name,
-        wanted_md=wanted[OPEN], items=telem_items[OPEN],
-    )
-    gen_hidden, md_dig_hidden = compute_generation_digest(
-        lane=HIDDEN, machine=machine, detail=detail, zone_name=zone_name,
-        wanted_md=wanted[HIDDEN], items=telem_items[HIDDEN],
-    )
-    open_current = (
-        (not frozen)
-        and bool(telem_items[OPEN])
-        and generation_is_current(
-            open_root, gen_open, lane=OPEN, machine=machine, detail=detail, zone_name=zone_name
-        )
-    )
-    hidden_current = bool(telem_items[HIDDEN]) and generation_is_current(
-        hidden_root, gen_hidden, lane=HIDDEN, machine=machine, detail=detail, zone_name=zone_name
-    )
-
-    # First remove every withdrawn, outdated, or unsafe file/DB from open/ BEFORE staging writes.
-    if frozen:
-        removed_open, changed_open = _prune(
-            open_root, wanted[OPEN], changed=True, keep_telemetry=True
-        )
-        if (
-            removed_open > 0
-            or changed_open > 0
-            or not frozen_open_db_is_safe(
-                open_root,
-                machine=machine,
-                detail=detail,
-                zone_name=zone_name,
-                wanted_md=wanted[OPEN],
-                items=telem_items[OPEN],
+        private_src_set = frozenset(s.lower() for s in rules.sources)
+        for item in convs:
+            observed_workspaces.update(item.workspaces)
+            item.listed = _listed(item, rules)
+            item.source_private = bool(
+                private_src_set and any(src.lower() in private_src_set for src, _ in item.natives)
             )
-        ):
-            invalidate_lane_telemetry(open_root)
-    else:
-        if not open_current:
-            invalidate_lane_telemetry(open_root)
-        removed_open, _ = _prune(
-            open_root, wanted[OPEN], changed=True, keep_telemetry=open_current
-        )
-    if open_root.is_dir() and not any(open_root.iterdir()):
-        with contextlib.suppress(OSError):
-            open_root.rmdir()
+        # A listed session hides its sub-agents even when it can no longer be read itself.
+        named = {key for pair in links for key in pair
+                 if any(fnmatch.fnmatchcase(key[1], p) for p in rules.patterns)}
+        related = {key for pair in links if named.intersection(pair) for key in pair}
+        for item in convs:
+            item.listed = item.listed or bool(related.intersection(item.natives))
+        copy_groups = _spread(convs, links, wrapper_links, copy_links, policy)
 
-    stage_dir = Path(tempfile.mkdtemp(prefix=f".telemetry-stage-{machine}-", dir=out_dir))
-    try:
+        # Group conversations by copy_group so H_MASK propagates within each group while
+        # streaming every built Markdown file + telemetry row directly to disk (O(1) RAM).
+        group_by_idx: dict[int, list[int]] = {}
+        for group in copy_groups:
+            sorted_grp = sorted(group)
+            for i in sorted_grp:
+                group_by_idx[i] = sorted_grp
+
+        # Sweep any stale staging folders left behind by a previous crashed/SIGKILLed run
+        stage_prefix = f".telemetry-stage-{machine}-"
+        for entry in list(out_dir.iterdir()):
+            if entry.name.startswith(stage_prefix) and entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+        stage_dir = Path(tempfile.mkdtemp(prefix=stage_prefix, dir=out_dir))
+        stage_md = {OPEN: stage_dir / "md" / OPEN, HIDDEN: stage_dir / "md" / HIDDEN}
+        for lane, lane_root in ((OPEN, open_root), (HIDDEN, hidden_root)):
+            stage_db = stage_dir / f"{lane}-{TELEMETRY_DB_NAME}"
+            writers[lane] = (
+                SeededTelemetryWriter(stage_db, seed_db=lane_root / TELEMETRY_DB_NAME,
+                                      lane=lane, machine=machine, detail=detail,
+                                      zone_name=zone_name)
+                if seeded[lane]
+                else StreamingTelemetryWriter(stage_db, lane=lane, machine=machine,
+                                              detail=detail, zone_name=zone_name)
+            )
+        sink = _BuildSink(stage_md, writers, explain=explain,
+                          records=[] if run_cache is not None else None)
+        convs_opt: list[_Conv | None] = list(convs)
+        convs.clear()
+        visited: set[int] = set()
+
+        def _hydrate(it: _Conv) -> None:
+            if it.conv is None and it.spill_path is not None:
+                with it.spill_path.open("rb") as fh:
+                    it.conv, it.raws, it.primaries, it.occ_by_id = pickle.load(fh)
+            if it.conv is None:
+                raise _CacheStale  # a cached conversation that was never materialized
+
+        def _release(it: _Conv) -> None:
+            if it.spill_path is not None:
+                with contextlib.suppress(OSError):
+                    it.spill_path.unlink(missing_ok=True)
+                it.spill_path = None
+            it.conv = None
+            it.raws = []
+            it.primaries = {}
+            it.occ_by_id = {}
+
+        ordered_groups: list[list[int]] = []
+        for idx in range(len(convs_opt)):
+            if idx in visited:
+                continue
+            grp_indices = group_by_idx.get(idx, [idx])
+            for g_i in grp_indices:
+                visited.add(g_i)
+            ordered_groups.append(grp_indices)
+
+        lookup: Callable[[_Conv, str], dict[str, Any] | None] | None = None
+        if run_cache is not None and run_cache.outputs:
+            outputs = run_cache.outputs
+
+            def lookup(item: _Conv, variant: str) -> dict[str, Any] | None:
+                hit = outputs.get((item.conv_id, variant))
+                if hit is None or not item.conv_key or hit[0] != item.conv_key:
+                    return None
+                _key, published, rec = hit
+                if rec.get("kind") == "file" and not (published and seeded[rec.get("lane")]):
+                    return None
+                return dict(rec)
+
+            # Every conversation whose file must be built, and every open copy that may
+            # have to be built again for ``hidden/``, is normalized again first (once).
+            needed: set[str] = set()
+            for grp_indices in ordered_groups:
+                maybe_fail = False
+                open_items: list[_Conv] = []
+                for g_i in grp_indices:
+                    item = convs_opt[g_i]
+                    assert item is not None
+                    if item.copy_of is not None:
+                        continue
+                    lane, _why = place(item, rules, policy)
+                    if lane is None:
+                        continue
+                    hit = lookup(item, lane)
+                    if hit is None and item.conv is None and item.spill_path is None:
+                        needed.add(item.batch_key)
+                    if lane == OPEN:
+                        open_items.append(item)
+                        maybe_fail = maybe_fail or hit is None or hit["kind"] == "mask"
+                if maybe_fail:
+                    for item in open_items:
+                        if lookup(item, "mask") is None and item.conv is None \
+                                and item.spill_path is None:
+                            needed.add(item.batch_key)
+            if needed:
+                assert run_cache.materialize is not None
+                run_cache.materialize(needed)
+
+        can_p3_parallel = (
+            lookup is None
+            and eff_workers > 1
+            and len(ordered_groups) >= 16
+            and all(
+                convs_opt[g_i] is not None and convs_opt[g_i].spill_path is not None
+                for grp in ordered_groups
+                for g_i in grp
+            )
+        )
+        if can_p3_parallel:
+            shard_dir = stage_dir / "shards"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            n_batches = min(len(ordered_groups), eff_workers * 2)
+            batches: list[tuple[int, list[list[_Conv]]]] = [
+                (b_i, []) for b_i in range(n_batches)
+            ]
+            for g_pos, grp_indices in enumerate(ordered_groups):
+                grp_items = [convs_opt[g_i] for g_i in grp_indices]
+                for g_i in grp_indices:
+                    convs_opt[g_i] = None
+                batches[g_pos % n_batches][1].append(
+                    [it for it in grp_items if it is not None]
+                )
+            batches = [(b_i, grps) for b_i, grps in batches if grps]
+            with ProcessPoolExecutor(
+                max_workers=min(eff_workers, len(batches)),
+                mp_context=tpar.mp_context(),
+                initializer=tpar._init_pass3_worker,
+                initargs=(
+                    time_zone_arg, zone_name, machine, detail, rules, policy,
+                    stage_md[OPEN], stage_md[HIDDEN], shard_dir, True, True, scrub_hidden,
+                    hidden_hosts, hidden_secrets, disabled_rules, explain,
+                    sink.records is not None,
+                ),
+            ) as pool:
+                p3_results = list(pool.map(tpar._pass3_build_batch, batches))
+            p3_results.sort(key=lambda r: r["batch_id"])
+            for res_b in p3_results:
+                sink.duplicates += res_b["duplicates"]
+                sink.empty += res_b["empty"]
+                sink.undated += res_b["undated"]
+                sink.excluded.update(res_b["excluded"])
+                sink.hidden.update(res_b["hidden"])
+                sink.md_digests[OPEN].update(res_b["md_digests"][OPEN])
+                sink.md_digests[HIDDEN].update(res_b["md_digests"][HIDDEN])
+                sink.file_metas.extend(res_b["file_metas"])
+                sink.built += res_b["built"]
+                sink.emitted.update(res_b["emitted"])
+                if sink.records is not None:
+                    sink.records.extend(res_b["records"])
+                if explain:
+                    for bkt in (OPEN, HIDDEN, "not_written"):
+                        for row in res_b["explain_rows"][bkt]:
+                            if len(sink.explain_rows[bkt]) < 50:
+                                sink.explain_rows[bkt].append(row)
+                for lane_key, shard_key in ((OPEN, "open_shard"), (HIDDEN, "hidden_shard")):
+                    sinfo = res_b[shard_key]
+                    if sinfo is not None:
+                        s_path, s_digs, s_rels, s_convs, s_evs = sinfo
+                        writers[lane_key].merge_shard(s_path, s_digs, s_rels, s_convs, s_evs)
+                        with contextlib.suppress(OSError):
+                            s_path.unlink(missing_ok=True)
+        else:
+            for grp_indices in ordered_groups:
+                grp_items = [convs_opt[g_i] for g_i in grp_indices]
+                for g_i in grp_indices:
+                    convs_opt[g_i] = None
+                _build_group([it for it in grp_items if it is not None], env, sink,
+                             lookup=lookup, hydrate=_hydrate, release=_release)
+
+        summary.duplicates += sink.duplicates
+        summary.empty += sink.empty
+        summary.undated += sink.undated
+        summary.excluded.update(sink.excluded)
+        summary.hidden.update(sink.hidden)
+        md_digests, file_metas, explain_rows = sink.md_digests, sink.file_metas, sink.explain_rows
+        reused = sink.reused
+        days = 0
+        for lane in (OPEN, HIDDEN):
+            day_files = _day_files(file_metas, lane, machine, zone_name)
+            for rel, text in day_files.items():
+                md_digests[lane][rel] = _write_staged_md(stage_md[lane], rel, text)
+            days += len(day_files) if lane == OPEN else 0
+
+        frozen = not summary.complete
+        gen_open, md_dig_open = compute_generation_digest_from_digests(
+            lane=OPEN, machine=machine, detail=detail, zone_name=zone_name,
+            md_digests=md_digests[OPEN], item_digests=writers[OPEN].item_digests,
+        )
+        gen_hidden, md_dig_hidden = compute_generation_digest_from_digests(
+            lane=HIDDEN, machine=machine, detail=detail, zone_name=zone_name,
+            md_digests=md_digests[HIDDEN], item_digests=writers[HIDDEN].item_digests,
+        )
+        open_current = (
+            (not frozen)
+            and writers[OPEN].conversations_count > 0
+            and generation_is_current(
+                open_root, gen_open, lane=OPEN, machine=machine, detail=detail, zone_name=zone_name
+            )
+        )
+        hidden_current = writers[HIDDEN].conversations_count > 0 and generation_is_current(
+            hidden_root, gen_hidden, lane=HIDDEN, machine=machine, detail=detail,
+            zone_name=zone_name,
+        )
+
+        # Stage both databases before the mirror is touched: a seeded writer reads the
+        # published database it reuses rows from, and a failure leaves the mirror as is.
         staged_open: tuple[Path, str, int] | None = None
         staged_hidden: tuple[Path, str, int] | None = None
-        if not frozen and telem_items[OPEN] and not open_current:
-            open_stage_db = stage_dir / f"open-{TELEMETRY_DB_NAME}"
-            sha_o, ev_o = build_telemetry_sqlite(
-                open_stage_db, lane=OPEN, machine=machine, detail=detail,
-                zone_name=zone_name, generation=gen_open, items=telem_items[OPEN],
+        if not frozen and writers[OPEN].conversations_count > 0 and not open_current:
+            staged_open = writers[OPEN].finalize(gen_open)
+        else:
+            writers[OPEN].abort()
+        if writers[HIDDEN].conversations_count > 0 and not hidden_current:
+            staged_hidden = writers[HIDDEN].finalize(gen_hidden)
+        else:
+            writers[HIDDEN].abort()
+
+        # First remove every withdrawn, outdated, or unsafe file/DB from open/ BEFORE publishing.
+        if frozen:
+            removed_open, changed_open = _prune_digests(
+                open_root, md_digests[OPEN], changed=True, keep_telemetry=True,
+                trusted=reused[OPEN],
             )
-            staged_open = (open_stage_db, sha_o, ev_o)
-        if telem_items[HIDDEN] and not hidden_current:
-            hidden_stage_db = stage_dir / f"hidden-{TELEMETRY_DB_NAME}"
-            sha_h, ev_h = build_telemetry_sqlite(
-                hidden_stage_db, lane=HIDDEN, machine=machine, detail=detail,
-                zone_name=zone_name, generation=gen_hidden, items=telem_items[HIDDEN],
+            if (
+                removed_open > 0
+                or changed_open > 0
+                or not frozen_open_db_is_safe_from_digests(
+                    open_root,
+                    machine=machine,
+                    detail=detail,
+                    zone_name=zone_name,
+                    md_digests=md_digests[OPEN],
+                    item_digests=writers[OPEN].digest_pairs(),
+                )
+            ):
+                invalidate_lane_telemetry(open_root)
+        else:
+            if not open_current:
+                invalidate_lane_telemetry(open_root)
+            removed_open, _ = _prune_digests(
+                open_root, md_digests[OPEN], changed=True, keep_telemetry=open_current,
+                trusted=reused[OPEN],
             )
-            staged_hidden = (hidden_stage_db, sha_h, ev_h)
+        if open_root.is_dir() and not any(open_root.iterdir()):
+            with contextlib.suppress(OSError):
+                open_root.rmdir()
 
         if not hidden_current:
             invalidate_lane_telemetry(hidden_root)
-        removed_hidden, _ = _prune(hidden_root, wanted[HIDDEN], keep_telemetry=hidden_current)
+        removed_hidden, _ = _prune_digests(
+            hidden_root, md_digests[HIDDEN], keep_telemetry=hidden_current
+        )
         if hidden_root.is_dir() and not any(hidden_root.iterdir()):
             with contextlib.suppress(OSError):
                 hidden_root.rmdir()
         removed = removed_open + removed_hidden
 
-        written_hidden, same_hidden = _fill(hidden_root, wanted[HIDDEN])
+        def staged_only(lane: str) -> _StagedFiles:
+            return _StagedFiles(stage_md[lane], {
+                rel: d for rel, d in md_digests[lane].items() if rel not in reused[lane]})
+
+        written_hidden, same_hidden = _fill(hidden_root, staged_only(HIDDEN))
+        same_hidden += len(reused[HIDDEN])
         if staged_hidden is not None:
             publish_staged_telemetry(
                 hidden_root, staged_hidden[0], lane=HIDDEN, machine=machine,
                 detail=detail, zone_name=zone_name, generation=gen_hidden,
                 md_digest=md_dig_hidden, db_sha256=staged_hidden[1],
-                conversations_count=len(telem_items[HIDDEN]), events_count=staged_hidden[2],
+                conversations_count=writers[HIDDEN].conversations_count,
+                events_count=staged_hidden[2],
             )
 
-        written_open, same_open = (0, 0) if frozen else _fill(open_root, wanted[OPEN])
+        written_open, same_open = (
+            (0, 0) if frozen else _fill(open_root, staged_only(OPEN))
+        )
+        if not frozen:
+            same_open += len(reused[OPEN])
         if not frozen and staged_open is not None:
             publish_staged_telemetry(
                 open_root, staged_open[0], lane=OPEN, machine=machine,
                 detail=detail, zone_name=zone_name, generation=gen_open,
                 md_digest=md_dig_open, db_sha256=staged_open[1],
-                conversations_count=len(telem_items[OPEN]), events_count=staged_open[2],
+                conversations_count=writers[OPEN].conversations_count,
+                events_count=staged_open[2],
             )
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        for w in writers.values():
+            w.abort()
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        discarded = _discard(scratch)
+        if not discarded:
+            sys.stderr.write(f"aitopsy: temporary copies of the stores remain in {scratch}\n")
+    if not discarded:
+        summary.issues.append("temporary copies of the stores could not be deleted")
 
-    return {
+    open_count = writers[OPEN].conversations_count
+    hidden_count = writers[HIDDEN].conversations_count
+    result = {
         "out": str(out_dir), "machine": machine, "time_zone": zone_name, "detail": detail,
         "sources": list(sources), "complete": summary.complete, "open_frozen": frozen,
         "stores": summary.stores, "conversations_read": summary.read,
-        "conversations": {OPEN: sum(1 for f in files if f.lane == OPEN),
-                          HIDDEN: sum(1 for f in files if f.lane == HIDDEN)},
+        "conversations": {OPEN: open_count, HIDDEN: hidden_count},
         "written": {OPEN: written_open, HIDDEN: written_hidden},
         "unchanged": same_hidden + same_open, "removed": removed,
         "hidden": dict(sorted(summary.hidden.items())),
@@ -1677,7 +3510,94 @@ def _export(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
         "isolated": policy.isolated, "unknown_workspace": policy.unknown_workspace,
         "tool_paths": policy.tool_paths, "scratch_removed": discarded,
         "issues": summary.issues[:20],
+        "generations": {OPEN: gen_open if open_count > 0 else None,
+                        HIDDEN: gen_hidden if hidden_count > 0 else None},
     }
+    if explain:
+        result["explain"] = explain_rows
+    if run_cache is not None:
+        result["incremental"] = {
+            "warm": bool(run_cache.prior),
+            "stores_reused": run_cache.stores_reused,
+            "members_read": run_cache.members_read,
+            "batches_reused": sum(1 for v in run_cache.batches.values() if v is None),
+            "batches_normalized": sum(1 for v in run_cache.batches.values() if v is not None),
+            "chats_read_again": run_cache.reread,
+            "files_reused": len(reused[OPEN]) + len(reused[HIDDEN]),
+            "files_built": sink.built if sink is not None else 0,
+        }
+    # The signature must record the marker/git state placement was decided on. If a marker
+    # or checkout changed while the run was going (or two workers saw it differently), the
+    # mirror may already be stale: write no signature, so the next run decides again.
+    for ws in observed_workspaces - placed_state.keys():
+        placed_state[ws] = None
+    placed_stable = all(v is not None for v in placed_state.values()) and (
+        _workspace_policy_state(placed_state.keys()) == placed_state
+    )
+    sig_payload: dict[str, Any] | None = None
+    open_md_stats = _lane_md_stats(open_root)
+    hidden_md_stats = _lane_md_stats(hidden_root)
+    if (
+        sig_ok
+        and summary.complete
+        and fast_fp
+        and placed_stable
+        and (open_count > 0 or hidden_count > 0)
+        and open_md_stats is not None
+        and hidden_md_stats is not None
+    ):
+        sig_payload = {
+            "fingerprint": fast_fp,
+            "gen_open": gen_open if open_count > 0 else None,
+            "gen_hidden": gen_hidden if hidden_count > 0 else None,
+            "open_count": open_count,
+            "hidden_count": hidden_count,
+            "total_files": len(md_digests[OPEN]) + len(md_digests[HIDDEN]),
+            "workspace_state": placed_state,
+            "open_md_stats": open_md_stats,
+            "hidden_md_stats": hidden_md_stats,
+            "result": {k: v for k, v in result.items() if k not in ("explain", "incremental")},
+        }
+    sig_path = out_dir / f".transcripts-sig.{machine}.json"
+    if run_cache is not None:
+        if (summary.complete and not frozen and discarded and sink is not None
+                and open_md_stats is not None and hidden_md_stats is not None):
+            assert sink.records is not None
+            run_cache.cache.save(
+                meta={
+                    "rules_fp": rules_fp,
+                    f"gen_{OPEN}": gen_open if open_count > 0 else "",
+                    f"gen_{HIDDEN}": gen_hidden if hidden_count > 0 else "",
+                    "md_stats": json.dumps({OPEN: open_md_stats, HIDDEN: hidden_md_stats}),
+                    "fast_sig": json.dumps(sig_payload, sort_keys=True),
+                },
+                stores=run_cache.stores,
+                batches=run_cache.batches,
+                outputs=_cache_outputs(sink),
+            )
+    elif sig_payload is not None:
+        tmp_sig = out_dir / f".transcripts-sig.{machine}.json.part"
+        with contextlib.suppress(OSError):
+            tmp_sig.write_text(json.dumps(sig_payload, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_sig, sig_path)
+    else:
+        with contextlib.suppress(OSError):
+            sig_path.unlink(missing_ok=True)
+    return result
+
+
+def _cache_outputs(sink: _BuildSink) -> list[tuple[str, str, str, bool, dict[str, Any]]]:
+    """Every file decision of this run (built now or reused), for the next run."""
+    assert sink.records is not None
+    out: dict[tuple[str, str], tuple[str, bool, dict[str, Any]]] = {}
+    for cid, variant, key, rec in sink.records:
+        rec = {k: v for k, v in rec.items() if k != "_built"}
+        if rec.get("kind") == "file" and "rel" not in rec:
+            continue  # built, then superseded by its masking copy: nothing was published
+        out[(cid, variant)] = (key, (cid, variant) in sink.emitted, rec)
+    return [(cid, variant, key, pub, rec) for (cid, variant), (key, pub, rec) in out.items()]
+
+
 
 
 __all__ = ["DETAIL_MODES", "HIDDEN", "ISOLATED_MODES", "MARKER", "OPEN", "SOURCES", "HideRules",

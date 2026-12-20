@@ -22,7 +22,8 @@ across chunk boundaries. :meth:`signature` digests the hot blocks of one raw cha
 their class; folding it into the chat's raw digest makes any reuse of an earlier
 normalization class-aware.
 
-Memory is bounded: blocks are keyed by 32-byte digests, sessions by their hash, at most
+Memory is bounded: blocks are keyed by 32-byte digests, sessions by a stable 64-bit hash
+(:func:`session_key`, identical in every process and run), at most
 ``min_sessions - 1`` witnesses are kept per cold block and ``witness_cap`` per hot
 repeated block, and at most ``max_tracked`` cold blocks are tracked; past that the
 oldest blocks seen in a single session are forgotten first (they can then no longer
@@ -46,6 +47,16 @@ DEFAULT_WITNESS_CAP = 64
 def _digest(block: str) -> bytes:
     """Digest of the whitespace-normalized block (``bytes`` of :func:`.authorship.block_hash`)."""
     return hashlib.sha256(" ".join(block.split()).encode("utf-8")).digest()
+
+
+def session_key(conv: Any) -> int:
+    """Stable 64-bit id of a conversation's session (the same in every process and run).
+
+    ``hash(str)`` is salted per process, so a session observed by the parent and by a
+    worker, or cached by an earlier run, would count as two distinct sessions.
+    """
+    text = str(conv.provider_session_id or conv.conv_id)
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest(), "big")
 
 
 def user_blocks(turn: Any) -> list[str]:
@@ -73,13 +84,56 @@ class BackstopTracker:
         self.evicted = 0
 
     # -- observation -------------------------------------------------------------------
+    @classmethod
+    def extract_observations(
+        cls, convs: Iterable[Any], *, min_chars: int = 80
+    ) -> list[tuple[bytes, int, str, bool, bool]]:
+        """Extract compact ``(digest, session, conv_id, flagged_turn, text_flagged)`` tuples.
+
+        Pure function safe to run inside worker processes; parent replays the returned list
+        via :meth:`replay_observations` in deterministic order.
+        """
+        obs: list[tuple[bytes, int, str, bool, bool]] = []
+        for conv in convs:
+            if is_untrusted_store(conv.store_kind):
+                continue
+            session = session_key(conv)
+            for turn in conv.turns:
+                blocks = user_blocks(turn)
+                if not blocks:
+                    continue
+                mixed = len(blocks) > 1
+                transport = getattr(turn, "transport", None) or {}
+                flagged_turn = mixed or cls._transport_flag(turn, transport)
+                for block in blocks:
+                    if len(block) >= min_chars:
+                        obs.append((
+                            _digest(block),
+                            session,
+                            conv.conv_id,
+                            flagged_turn,
+                            False if flagged_turn else (text_signal(block) is not None),
+                        ))
+        return obs
+
+    def replay_observations(
+        self, observations: Iterable[tuple[bytes, int, str, bool, bool]]
+    ) -> list[str]:
+        """Replay pre-extracted observations in exact deterministic order."""
+        stale: list[str] = []
+        for digest, session, conv_id, flagged_turn, text_flagged in observations:
+            stale.extend(
+                self._see_precomputed(digest, session, conv_id, flagged_turn, text_flagged)
+            )
+        return stale
+
     def observe(self, convs: Iterable[Any]) -> list[str]:
         """Record the user blocks of ``convs``; returns chats whose block class changed."""
         stale: list[str] = []
         for conv in convs:
             if is_untrusted_store(conv.store_kind):
                 continue
-            session = hash(str(conv.provider_session_id or conv.conv_id))
+            session = session_key(conv)
             for turn in conv.turns:
                 blocks = user_blocks(turn)
                 if not blocks:
@@ -101,6 +155,18 @@ class BackstopTracker:
 
     def _see(self, digest: bytes, block: str, session: int, conv_id: str,
              flagged: bool) -> list[str]:
+        return self._see_precomputed(digest, session, conv_id, flagged, None, block=block)
+
+    def _see_precomputed(
+        self,
+        digest: bytes,
+        session: int,
+        conv_id: str,
+        flagged: bool,
+        text_flagged: bool | None,
+        *,
+        block: str = "",
+    ) -> list[str]:
         if digest in self._boiler:
             return []
         if digest in self._repeat:
@@ -130,7 +196,10 @@ class BackstopTracker:
             self._cold[digest] = (sessions, witnesses, flagged)
             return []
         del self._cold[digest]  # hot: classification of earlier observations is now stale
-        if flagged or text_signal(block) is not None:  # text checked once, when hot
+        is_text_sig = (
+            text_flagged if text_flagged is not None else (text_signal(block) is not None)
+        )
+        if flagged or is_text_sig:  # text checked once, when hot
             self._boiler.add(digest)
         else:
             self._repeat[digest] = list(witnesses[: self._witness_cap])
@@ -158,18 +227,24 @@ class BackstopTracker:
         """Hot standalone prompt hashes: visible, capped at ``human_pasted``."""
         return frozenset(d.hex() for d in self._repeat)
 
+    @staticmethod
+    def block_digests(raw: Any, *, min_chars: int = 80) -> list[bytes]:
+        """Digests of the user blocks of one raw chat that :meth:`signature` looks at."""
+        return [_digest(block) for turn in getattr(raw, "turns", ())
+                for block in user_blocks(turn) if len(block) >= min_chars]
+
     def signature(self, raw: Any) -> str | None:
         """Digest of the hot blocks of one raw chat and their class (``None``: none)."""
+        return self.signature_of(self.block_digests(raw, min_chars=self._min_chars))
+
+    def signature_of(self, digests: Iterable[bytes]) -> str | None:
+        """:meth:`signature` from the chat's :meth:`block_digests` (no text needed)."""
         marks = []
-        for turn in getattr(raw, "turns", ()):
-            for block in user_blocks(turn):
-                if len(block) < self._min_chars:
-                    continue
-                digest = _digest(block)
-                if digest in self._boiler:
-                    marks.append("b" + digest.hex()[:16])
-                elif digest in self._repeat:
-                    marks.append("r" + digest.hex()[:16])
+        for digest in digests:
+            if digest in self._boiler:
+                marks.append("b" + digest.hex()[:16])
+            elif digest in self._repeat:
+                marks.append("r" + digest.hex()[:16])
         if not marks:
             return None
         return hashlib.sha256("|".join(sorted(marks)).encode("utf-8")).hexdigest()[:32]
@@ -179,4 +254,6 @@ class BackstopTracker:
                 "repeated": len(self._repeat), "evicted": self.evicted}
 
 
-__all__ = ["DEFAULT_MAX_TRACKED", "DEFAULT_WITNESS_CAP", "BackstopTracker", "user_blocks"]
+__all__ = [
+    "DEFAULT_MAX_TRACKED", "DEFAULT_WITNESS_CAP", "BackstopTracker", "session_key", "user_blocks",
+]

@@ -55,14 +55,33 @@ def _delegate(command: str, module: str, *names: str) -> Callable[..., Any]:
 
 
 def run_hook(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
-    """``aitopsy hook session-end``: one incremental delta; never reads stdin."""
-    if args.action != "session-end":
-        raise UsageError(f"unknown hook action {args.action!r}",
-                         details={"usage": "aitopsy hook session-end [--store ID] "
-                                           "[--harness ID]"})
-    from aitopsy.commands.hook_cmd import run_session_end
+    """``aitopsy hook {session-end,mirror,install,uninstall}``: zero-daemon hooks."""
+    if args.action == "session-end":
+        from aitopsy.commands.hook_cmd import run_session_end
 
-    return run_session_end(args, ctx)
+        return run_session_end(args, ctx)
+    if args.action == "mirror":
+        from aitopsy.commands.hook_cmd import run_mirror_hook
+
+        return run_mirror_hook(args, ctx)
+    if args.action == "install":
+        from aitopsy.commands.hook_install import run_hook_install
+
+        return run_hook_install(args, ctx)
+    if args.action == "uninstall":
+        from aitopsy.commands.hook_install import run_hook_uninstall
+
+        return run_hook_uninstall(args, ctx)
+    raise UsageError(
+        f"unknown hook action {args.action!r}",
+        details={
+            "usage": (
+                "aitopsy hook session-end [--store ID] [--harness ID] | "
+                "aitopsy hook mirror [--out DIR] [--push] [--lane {open,private}] [--detach] | "
+                "aitopsy hook {install,uninstall} [--target {claude,codex,all}] [--commit]"
+            )
+        },
+    )
 
 
 def run_liveness(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:

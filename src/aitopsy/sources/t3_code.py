@@ -30,6 +30,7 @@ content blocks.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -240,12 +241,49 @@ class T3CodeAdapter(BaseAdapter):
                     thread_model = thread_model or val[:120]
         return thread_model, run_models
 
-    # -- records ---------------------------------------------------------------------
-    def read_chat(self, snapshot: Snapshot, ref: NativeChatRef) -> Iterator[dict[str, Any]]:
+    # -- opt-in snapshot session cache (zero leaked fds for standalone read_chat callers) --
+    def open_snapshot_cache(self, snapshot: Snapshot) -> None:
+        key = (snapshot.snapshot_id, snapshot.path)
+        cache = getattr(self, "_snap_cache", None)
+        if cache is not None and cache[0] == key:
+            return
+        self.close_snapshot_cache()
         conn = self.connect(snapshot)
         try:
             tables = set(table_names(conn))
-            cwd = self._workspaces(conn, tables).get(ref.native_id)
+            workspaces = self._workspaces(conn, tables)
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+            raise
+        self._snap_cache = (key, conn, tables, workspaces)
+
+    def close_snapshot_cache(self) -> None:
+        cache = getattr(self, "_snap_cache", None)
+        if cache is not None:
+            with contextlib.suppress(sqlite3.Error):
+                cache[1].close()
+            self._snap_cache = None
+
+    # -- records ---------------------------------------------------------------------
+    def read_chat(self, snapshot: Snapshot, ref: NativeChatRef) -> Iterator[dict[str, Any]]:
+        key = (snapshot.snapshot_id, snapshot.path)
+        cache = getattr(self, "_snap_cache", None)
+        if cache is not None and cache[0] == key:
+            conn, tables, workspaces = cache[1], cache[2], cache[3]
+            own_conn = False
+        else:
+            conn = self.connect(snapshot)
+            own_conn = True
+            try:
+                tables = set(table_names(conn))
+                workspaces = self._workspaces(conn, tables)
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+                raise
+        try:
+            cwd = workspaces.get(ref.native_id)
             thread_mdl, run_mdls = self._thread_models(conn, tables, ref.native_id)
             rows: list[dict[str, Any]] = []
             if items.TURN_ITEMS in tables:
@@ -259,7 +297,8 @@ class T3CodeAdapter(BaseAdapter):
             if not rows and EVENTS in tables:
                 rows = self._event_rows(conn, ref.native_id)
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
         for seq, row in enumerate(rows):
             text = row["text"]
             role = row["role"]
@@ -443,7 +482,14 @@ class T3CodeAdapter(BaseAdapter):
                 if table not in tables:
                     continue
                 order = "sequence" if table != items.TURN_ITEMS else "rowid"
-                for r in conn.execute(f"SELECT {stream}, {order}, payload_json FROM {table}"):
+                sql = (
+                    f"SELECT {stream}, {order}, payload_json FROM {table} "
+                    "WHERE instr(CAST(payload_json AS TEXT), 'childThreadId') > 0 "
+                    "OR instr(CAST(payload_json AS TEXT), 'child_thread_id') > 0 "
+                    "OR instr(CAST(payload_json AS TEXT), 'providerSessionId') > 0 "
+                    "OR instr(CAST(payload_json AS TEXT), 'provider_session_id') > 0"
+                )
+                for r in conn.execute(sql):
                     payload = items.loads(r[2])
                     for child in items.iter_child_threads(payload):
                         add(child, r[0], "derived_from", {"table": table, order: r[1]})

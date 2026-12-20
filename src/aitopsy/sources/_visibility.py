@@ -96,9 +96,14 @@ def is_redacted(obj: Any) -> bool:
     """True when ``obj`` declares a ``redacted*`` type/kind/content_type or non-empty body."""
     if not isinstance(obj, Mapping):
         return False
-    if any(label(obj.get(k)).startswith("redacted") for k in _REDACTED_TYPE_KEYS):
-        return True
-    return any(label(k).startswith("redacted") and bool(v) for k, v in obj.items())
+    for k in _REDACTED_TYPE_KEYS:
+        val = obj.get(k)
+        if isinstance(val, str) and label(val).startswith("redacted"):
+            return True
+    return any(
+        v and isinstance(k, str) and label(k).startswith("redacted")
+        for k, v in obj.items()
+    )
 
 
 def declared_privacy(

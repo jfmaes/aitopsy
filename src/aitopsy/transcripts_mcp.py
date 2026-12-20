@@ -14,6 +14,9 @@ import os
 import re
 import sys
 import tempfile
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +40,10 @@ MAX_BATCH_SIZE = 32
 MAX_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_RESPONSE_BYTES = 262_144  # 256 KiB
 SOCKET_TIMEOUT_S = 5.0
+MCP_HTTP_BUDGET_S = 20.0
+_HEAVY_TOOL_SEM = threading.BoundedSemaphore(4)
+_HEAVY_TOOL_ACQUIRE_TIMEOUT_S = 1.0
+_HEAVY_TOOLS = frozenset({"query_events", "summarize_telemetry", "search_transcripts"})
 MAX_SEARCH_LIMIT = 50
 MAX_READ_LINES = 400
 MAX_READ_CHARS = 32_000
@@ -285,26 +292,36 @@ class TranscriptStore:
     """Read-only view over a single exported lane directory (e.g. ``<out>/open``)."""
 
     root: Path
+    allowed_lane: str = "open"
+    machine_dir_resolver: Callable[[], dict[str, Path]] | None = None
 
     def __post_init__(self) -> None:
+        if self.allowed_lane not in ("open", "hidden"):
+            raise UsageError(f"unsupported allowed_lane: {self.allowed_lane!r}")
         resolved = self.root.expanduser().resolve()
-        bad_lane = any(
-            part.lower() in ("hidden", "private") for part in _lane_check_parts(resolved)
-        )
-        if not bad_lane and resolved.is_dir():
-            for child in ("hidden", "private"):
-                cand = resolved / child
-                if cand.exists() or cand.is_symlink():
-                    bad_lane = True
-                    break
-        if bad_lane:
-            raise UsageError(
-                "refusing to serve a hidden/ or private/ directory (or mixed parent root) "
-                "over transcripts-mcp; point --root at open/ only"
+        if self.allowed_lane == "open":
+            bad_lane = any(
+                part.lower() in ("hidden", "private") for part in _lane_check_parts(resolved)
             )
+            if not bad_lane and resolved.is_dir():
+                for child in ("hidden", "private"):
+                    cand = resolved / child
+                    if cand.exists() or cand.is_symlink():
+                        bad_lane = True
+                        break
+            if bad_lane:
+                raise UsageError(
+                    "refusing to serve a hidden/ or private/ directory (or mixed parent root) "
+                    "over transcripts-mcp; point --root at open/ only"
+                )
         object.__setattr__(self, "root", resolved)
 
-    def _safe_path(self, rel_path: str) -> Path:
+    def _resolve_machine_dirs(self) -> dict[str, Path] | None:
+        if self.machine_dir_resolver is None:
+            return None
+        return self.machine_dir_resolver()
+
+    def _safe_path(self, rel_path: str) -> tuple[Path, PurePosixPath]:
         if not isinstance(rel_path, str) or not rel_path.strip():
             raise UsageError("path must be a non-empty relative path")
         win = PureWindowsPath(rel_path)
@@ -316,14 +333,41 @@ class TranscriptStore:
             or bool(win.drive)
         ):
             raise UsageError("path must be relative to the transcripts root")
-        cur = self.root
-        for part in PurePosixPath(rel_path.replace("\\", "/")).parts:
-            if part in ("", "."):
-                continue
-            if part == "..":
-                raise UsageError("path escapes the transcripts root")
-            if part.lower() in ("hidden", "private"):
+        raw_parts = [
+            p for p in PurePosixPath(rel_path.replace("\\", "/")).parts if p not in ("", ".")
+        ]
+        if not raw_parts:
+            raise UsageError("path must be a non-empty relative path")
+        if any(p == ".." for p in raw_parts):
+            raise UsageError("path escapes the transcripts root")
+        if self.allowed_lane == "open" and any(
+            p.lower() in ("hidden", "private") for p in raw_parts
+        ):
+            raise UsageError(f"transcript not found: {rel_path}")
+
+        machine_dirs = self._resolve_machine_dirs()
+        if machine_dirs is not None:
+            mach = raw_parts[0]
+            base_dir = machine_dirs.get(mach)
+            if base_dir is None or len(raw_parts) < 2:
                 raise UsageError(f"transcript not found: {rel_path}")
+            base_resolved = base_dir.resolve()
+            if not base_resolved.is_relative_to(self.root):
+                raise UsageError("path escapes the transcripts root")
+            cur = base_resolved
+            for part in raw_parts[1:]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise UsageError(f"transcript not found: {rel_path}")
+            candidate = cur.resolve()
+            if not candidate.is_relative_to(base_resolved):
+                raise UsageError("path escapes the transcripts root")
+            if candidate.suffix.lower() != ".md" or not candidate.is_file():
+                raise UsageError(f"transcript not found: {rel_path}")
+            return candidate, PurePosixPath(*raw_parts)
+
+        cur = self.root
+        for part in raw_parts:
             cur = cur / part
             if cur.is_symlink():
                 raise UsageError(f"transcript not found: {rel_path}")
@@ -332,35 +376,68 @@ class TranscriptStore:
             raise UsageError("path escapes the transcripts root")
         if candidate.suffix.lower() != ".md" or not candidate.is_file():
             raise UsageError(f"transcript not found: {rel_path}")
-        return candidate
+        return candidate, PurePosixPath(candidate.relative_to(self.root).as_posix())
 
-    def _iter_md(self) -> list[Path]:
+    def _iter_md(self) -> list[tuple[PurePosixPath, Path]]:
         if not self.root.is_dir():
             return []
-        found: list[Path] = []
+        found: list[tuple[PurePosixPath, Path]] = []
+        machine_dirs = self._resolve_machine_dirs()
+        if machine_dirs is not None:
+            for mach, gen_dir in sorted(machine_dirs.items(), key=lambda kv: kv[0].lower()):
+                if not gen_dir.is_dir() or gen_dir.is_symlink():
+                    continue
+                base_resolved = gen_dir.resolve()
+                if not base_resolved.is_relative_to(self.root):
+                    continue
+                for dirpath, dirnames, filenames in os.walk(base_resolved, followlinks=False):
+                    base = Path(dirpath)
+                    dirnames[:] = [
+                        d
+                        for d in dirnames
+                        if not d.startswith(".")
+                        and not (base / d).is_symlink()
+                        and (self.allowed_lane != "open" or d.lower() not in ("hidden", "private"))
+                    ]
+                    for name in filenames:
+                        if not name.lower().endswith(".md"):
+                            continue
+                        p = base / name
+                        if p.is_symlink():
+                            continue
+                        resolved = p.resolve()
+                        if resolved.is_relative_to(base_resolved):
+                            rel = PurePosixPath(mach) / PurePosixPath(
+                                resolved.relative_to(base_resolved).as_posix()
+                            )
+                            found.append((rel, resolved))
+            return found
+
         for dirpath, dirnames, filenames in os.walk(self.root, followlinks=False):
             base = Path(dirpath)
             dirnames[:] = [
                 d
                 for d in dirnames
-                if d.lower() not in ("hidden", "private") and not (base / d).is_symlink()
+                if not d.startswith(".")
+                and not (base / d).is_symlink()
+                and (self.allowed_lane != "open" or d.lower() not in ("hidden", "private"))
             ]
             for name in filenames:
-                if not name.endswith(".md"):
+                if not name.lower().endswith(".md"):
                     continue
                 p = base / name
                 if p.is_symlink():
                     continue
                 resolved = p.resolve()
                 if resolved.is_relative_to(self.root):
-                    found.append(resolved)
+                    rel_p = PurePosixPath(resolved.relative_to(self.root).as_posix())
+                    found.append((rel_p, resolved))
         return found
 
     def list_days(self, *, machine: str | None = None, limit: int = 30) -> dict[str, Any]:
         cap = max(1, min(_as_int(limit, "limit"), 100))
         rows: list[dict[str, str]] = []
-        for p in self._iter_md():
-            rel = p.relative_to(self.root)
+        for rel, p in self._iter_md():
             parts = rel.parts
             if len(parts) == 3 and parts[1] == "days" and _DAY_RE.match(p.stem):
                 mach = parts[0]
@@ -381,6 +458,7 @@ class TranscriptStore:
         date_to: str | None = None,
         include_delegated: bool = False,
         limit: int = 15,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         cap = max(1, min(_as_int(limit, "limit"), MAX_SEARCH_LIMIT))
         terms = [t.lower() for t in (query or "").split() if t.strip()]
@@ -388,9 +466,12 @@ class TranscriptStore:
         harn_q = (harness or "").strip().lower()
         mach_q = (machine or "").strip().lower()
         matches: list[dict[str, Any]] = []
+        truncated_by_budget = False
 
-        for p in self._iter_md():
-            rel = p.relative_to(self.root)
+        for rel, p in self._iter_md():
+            if deadline is not None and time.monotonic() >= deadline:
+                truncated_by_budget = True
+                break
             parts = rel.parts
             if len(parts) >= 2 and parts[1] == "days":
                 continue
@@ -429,12 +510,15 @@ class TranscriptStore:
             })
 
         matches.sort(key=lambda m: (str(m["last_activity"]), m["path"]), reverse=True)
-        return {"matches": matches[:cap], "total_matches": len(matches)}
+        out: dict[str, Any] = {"matches": matches[:cap], "total_matches": len(matches)}
+        if truncated_by_budget:
+            out["partial"] = True
+        return out
 
     def read_transcript(
         self, *, path: str, start_line: int = 1, num_lines: int = 120
     ) -> dict[str, Any]:
-        target = self._safe_path(path)
+        target, logical_rel = self._safe_path(path)
         start = max(1, _as_int(start_line, "start_line"))
         count = max(1, min(_as_int(num_lines, "num_lines"), MAX_READ_LINES))
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -452,7 +536,7 @@ class TranscriptStore:
             used += len(entry) + 1
         end_line = start + len(rendered) - 1 if rendered else start - 1
         return {
-            "path": target.relative_to(self.root).as_posix(),
+            "path": logical_rel.as_posix(),
             "start_line": start,
             "end_line": end_line,
             "total_lines": total,
@@ -483,6 +567,7 @@ class TranscriptStore:
         limit: int = 20,
         offset: int = 0,
         max_chars_per_event: int = 800,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         cap = max(1, min(_as_int(limit, "limit"), MAX_SEARCH_LIMIT))
         off = max(0, min(_as_int(offset, "offset"), 2000))
@@ -511,6 +596,9 @@ class TranscriptStore:
             limit=cap,
             offset=off,
             max_chars_per_event=chars,
+            expected_lane=self.allowed_lane,
+            machine_dirs=self._resolve_machine_dirs(),
+            deadline=deadline,
         )
 
     def summarize_telemetry(
@@ -524,6 +612,7 @@ class TranscriptStore:
         model: str | None = None,
         include_delegated: bool = False,
         top_k: int = 15,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         k_cap = max(1, min(_as_int(top_k, "top_k"), 50))
         inc_del = _as_bool(include_delegated, "include_delegated")
@@ -537,6 +626,9 @@ class TranscriptStore:
             model=_as_opt_str(model, "model"),
             include_delegated=inc_del,
             top_k=k_cap,
+            expected_lane=self.allowed_lane,
+            machine_dirs=self._resolve_machine_dirs(),
+            deadline=deadline,
         )
 
 
@@ -605,7 +697,9 @@ def _valid_rpc_id(value: Any) -> bool:
     return isinstance(value, float) and math.isfinite(value)
 
 
-def _handle_one_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | None:
+def _handle_one_rpc(
+    store: TranscriptStore, payload: Any, *, deadline: float | None = None
+) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
         return _rpc_error(None, -32600, "Invalid Request")
     has_id = "id" in payload
@@ -641,6 +735,16 @@ def _handle_one_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | No
             args = {}
         if not isinstance(args, dict):
             return _rpc_error(msg_id, -32602, "arguments must be an object")
+        if deadline is not None and time.monotonic() >= deadline:
+            return _rpc_error(msg_id, -32000, "Request time budget exceeded")
+        acquired = False
+        if name in _HEAVY_TOOLS:
+            wait_s = _HEAVY_TOOL_ACQUIRE_TIMEOUT_S
+            if deadline is not None:
+                wait_s = max(0.0, min(wait_s, deadline - time.monotonic()))
+            acquired = _HEAVY_TOOL_SEM.acquire(timeout=wait_s)
+            if not acquired:
+                return _rpc_error(msg_id, -32000, "Server busy: too many concurrent queries")
         try:
             if name == "list_days":
                 data = store.list_days(
@@ -660,6 +764,7 @@ def _handle_one_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | No
                     date_to=args.get("date_to"),
                     include_delegated=inc_del,
                     limit=args.get("limit", 15),
+                    deadline=deadline,
                 )
             elif name == "read_transcript":
                 data = store.read_transcript(
@@ -689,6 +794,7 @@ def _handle_one_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | No
                     limit=args.get("limit", 20),
                     offset=args.get("offset", 0),
                     max_chars_per_event=args.get("max_chars_per_event", 800),
+                    deadline=deadline,
                 )
             elif name == "summarize_telemetry":
                 data = store.summarize_telemetry(
@@ -700,6 +806,7 @@ def _handle_one_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | No
                     model=args.get("model"),
                     include_delegated=args.get("include_delegated", False),
                     top_k=args.get("top_k", 15),
+                    deadline=deadline,
                 )
             else:
                 return _rpc_error(msg_id, -32601, f"Unknown tool: {name}")
@@ -708,6 +815,9 @@ def _handle_one_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | No
                 "content": [{"type": "text", "text": f"Error: {exc}"}],
                 "isError": True,
             })
+        finally:
+            if acquired:
+                _HEAVY_TOOL_SEM.release()
         return _rpc_result(msg_id, {
             "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
             "isError": False,
@@ -715,14 +825,20 @@ def _handle_one_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | No
     return _rpc_error(msg_id, -32601, f"Method not found: {method}")
 
 
-def handle_rpc(store: TranscriptStore, payload: Any) -> dict[str, Any] | list[Any] | None:
+def handle_rpc(
+    store: TranscriptStore, payload: Any, *, deadline: float | None = None
+) -> dict[str, Any] | list[Any] | None:
     """Process one JSON-RPC 2.0 MCP message or batch; returns ``None`` for notifications."""
     if isinstance(payload, list):
         if not payload or len(payload) > MAX_BATCH_SIZE:
             return _rpc_error(None, -32600, "Invalid Request")
-        replies = [r for item in payload if (r := _handle_one_rpc(store, item)) is not None]
+        replies = [
+            r
+            for item in payload
+            if (r := _handle_one_rpc(store, item, deadline=deadline)) is not None
+        ]
         return replies or None
-    return _handle_one_rpc(store, payload)
+    return _handle_one_rpc(store, payload, deadline=deadline)
 
 
 def _rpc_result(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -863,7 +979,7 @@ def make_http_server(
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(HTTPStatus.OK, _rpc_error(None, -32700, "Parse error"))
                 return
-            reply = handle_rpc(store, payload)
+            reply = handle_rpc(store, payload, deadline=time.monotonic() + MCP_HTTP_BUDGET_S)
             if reply is None:
                 self._send_json(HTTPStatus.ACCEPTED, None)
             else:
@@ -909,7 +1025,7 @@ def serve_stdio(
             except json.JSONDecodeError:
                 reply: dict[str, Any] | list[Any] | None = _rpc_error(None, -32700, "Parse error")
             else:
-                reply = handle_rpc(store, payload)
+                reply = handle_rpc(store, payload, deadline=time.monotonic() + MCP_HTTP_BUDGET_S)
             if reply is not None:
                 raw_reply, _ = _serialize_bounded_rpc(reply)
                 writer.write(raw_reply.decode("utf-8") + "\n")

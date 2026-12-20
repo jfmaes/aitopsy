@@ -31,6 +31,7 @@ message is ``harness_injected``, never typed input.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
@@ -72,6 +73,9 @@ _CALL_TYPES = frozenset(
 )
 _OUTPUT_TYPES = frozenset({"function_call_output", "custom_tool_call_output", "tool_search_output"})
 _LEGACY_ITEM_TYPES = frozenset({"message", "reasoning", *_CALL_TYPES, *_OUTPUT_TYPES})
+# Records held back behind an assistant/tool-call turn awaiting its ``token_count`` event
+# (the turn first); a full buffer is released with the turn's usage unattributed.
+PENDING_CAP = 64
 
 
 def _native_id_for(rel: str, first: Any = None) -> str:
@@ -182,10 +186,27 @@ class CodexAdapter(BaseAdapter):
             "rollout-v2", "rollout-legacy", "state-threads", history.SCHEMA),
     )
     freeze_patterns = ("rollout-*.jsonl",)
+    member_kinds = frozenset({"dir"})  # a rollout directory: one session per file
 
     def __init__(self) -> None:
         super().__init__()
         self._history_snapshots: dict[str, bool] = {}
+        self._snap_cache: tuple[tuple[str, str], sqlite3.Connection] | None = None
+
+    def open_snapshot_cache(self, snapshot: Snapshot) -> None:
+        if not self._is_sqlite(snapshot):
+            return
+        key = (snapshot.snapshot_id, snapshot.path)
+        if self._snap_cache is not None and self._snap_cache[0] == key:
+            return
+        self.close_snapshot_cache()
+        self._snap_cache = (key, self.connect(snapshot))
+
+    def close_snapshot_cache(self) -> None:
+        if self._snap_cache is not None:
+            with contextlib.suppress(sqlite3.Error):
+                self._snap_cache[1].close()
+            self._snap_cache = None
 
     # -- fingerprint -----------------------------------------------------------------
     def sqlite_schema(self, tables: set[str], conn: sqlite3.Connection) -> tuple[str | None, bool]:
@@ -308,29 +329,34 @@ class CodexAdapter(BaseAdapter):
             yield from self._read_rollout(path, ref.locator)
 
     def _read_rollout(self, path: Path, rel: str) -> Iterator[dict[str, Any]]:
+        """Stream a rollout's records in order.
+
+        A ``token_count`` event's usage lands on the latest assistant/tool-call record with
+        text, so that record and the ones after it are held in ``pending`` until the usage
+        arrives, the next such record supersedes it, or :data:`PENDING_CAP` is reached.
+        """
         seq = 0
         ctx: dict[str, Any] = {"harness": "codex"}  # cwd/model carried onto every record
         calls: dict[str, dict[str, Any]] = {}  # call_id -> telemetry, joined onto outputs
         reused: set[str] = set()  # ids claimed by several calls: their outputs stay unjoined
-        records: list[dict[str, Any]] = []
-        last_model_idx: int | None = None
+        pending: list[dict[str, Any]] = []  # [model record awaiting usage, *later records]
         seen_token_totals: set[tuple[tuple[str, int], ...]] = set()
         for line_no, start, end, raw, obj in iter_jsonl(path):
             locator = f"{rel}#L{line_no}"
             pos = {"raw": raw, "byte_start": start, "byte_end": end, "locator": locator}
+            model = False  # an assistant/tool-call record with text (receives usage)
             if not isinstance(obj, dict):
-                records.append(
-                    make_record(
-                        seq=seq,
-                        role=None,
-                        author=AuthorKind.SYSTEM,
-                        text="",
-                        kind=MessageKind.META,
-                        meta={"unparseable": True},
-                        **pos,
-                    )
+                rec = make_record(
+                    seq=seq,
+                    role=None,
+                    author=AuthorKind.SYSTEM,
+                    text="",
+                    kind=MessageKind.META,
+                    meta={"unparseable": True},
+                    **pos,
                 )
                 seq += 1
+                yield from self._hold(pending, rec, model=False)
                 continue
             if "payload" in obj and isinstance(obj["payload"], dict):
                 etype, payload = obj.get("type"), obj["payload"]
@@ -348,9 +374,10 @@ class CodexAdapter(BaseAdapter):
                 if tok and (not tot_sig or tot_sig not in seen_token_totals):
                     if tot_sig:
                         seen_token_totals.add(tot_sig)
-                    if last_model_idx is not None:
-                        records[last_model_idx]["meta"].update(tok)
-                        last_model_idx = None
+                    if pending:
+                        pending[0]["meta"].update(tok)
+                        yield from pending
+                        pending.clear()
                 continue
             if etype == "turn_context":
                 ctx.update({k: payload[k] for k in ("cwd", "model")
@@ -366,30 +393,26 @@ class CodexAdapter(BaseAdapter):
                 }
                 meta = {**ctx, **meta}
                 text = str(payload.get("instructions") or "")
-                records.append(
-                    make_record(
-                        seq=seq,
-                        role="system",
-                        author=AuthorKind.HARNESS_INJECTED,
-                        text=text,
-                        ts=ts,
-                        kind=MessageKind.META,
-                        meta=meta,
-                        **pos,
-                    )
+                rec = make_record(
+                    seq=seq,
+                    role="system",
+                    author=AuthorKind.HARNESS_INJECTED,
+                    text=text,
+                    ts=ts,
+                    kind=MessageKind.META,
+                    meta=meta,
+                    **pos,
                 )
             elif etype == "compacted":
-                records.append(
-                    make_record(
-                        seq=seq,
-                        role="system",
-                        author=AuthorKind.HARNESS_INJECTED,
-                        text=str(payload.get("message") or ""),
-                        ts=ts,
-                        kind=MessageKind.META,
-                        meta={**ctx, "compacted": True},
-                        **pos,
-                    )
+                rec = make_record(
+                    seq=seq,
+                    role="system",
+                    author=AuthorKind.HARNESS_INJECTED,
+                    text=str(payload.get("message") or ""),
+                    ts=ts,
+                    kind=MessageKind.META,
+                    meta={**ctx, "compacted": True},
+                    **pos,
                 )
             elif etype == "response_item":
                 privacy = item_privacy(obj, payload)
@@ -431,13 +454,30 @@ class CodexAdapter(BaseAdapter):
                 rec = make_record(
                     seq=seq, role=role, author=author, text=text, ts=ts, kind=kind, meta=meta, **pos
                 )
-                if author in (AuthorKind.ASSISTANT, AuthorKind.TOOL_CALL) and text.strip():
-                    last_model_idx = len(records)
-                records.append(rec)
+                model = author in (AuthorKind.ASSISTANT, AuthorKind.TOOL_CALL) and bool(
+                    text.strip())
             else:
                 continue
             seq += 1
-        yield from records
+            yield from self._hold(pending, rec, model=model)
+        yield from pending
+
+    @staticmethod
+    def _hold(pending: list[dict[str, Any]], rec: dict[str, Any], *, model: bool
+              ) -> list[dict[str, Any]]:
+        """The records ``rec`` releases (in order); ``pending`` keeps the rest."""
+        if model:  # a newer turn: the held one can no longer receive usage
+            out = pending[:]
+            pending[:] = [rec]
+            return out
+        if not pending:
+            return [rec]
+        pending.append(rec)
+        if len(pending) < PENDING_CAP:
+            return []
+        out = pending[:]
+        pending.clear()
+        return out
 
     def _read_history(self, snapshot: Snapshot, ref: NativeChatRef) -> Iterator[dict[str, Any]]:
         rel, path = self.files(snapshot)[0]
@@ -461,6 +501,10 @@ class CodexAdapter(BaseAdapter):
 
     def _read_history_thread(self, snapshot: Snapshot, ref: NativeChatRef
                              ) -> Iterator[dict[str, Any]]:
+        key = (snapshot.snapshot_id, snapshot.path)
+        if self._snap_cache is not None and self._snap_cache[0] == key:
+            yield from history.thread_records(self._snap_cache[1], ref.native_id, _user_author)
+            return
         conn = self.connect(snapshot)
         try:
             yield from history.thread_records(conn, ref.native_id, _user_author)
@@ -468,6 +512,14 @@ class CodexAdapter(BaseAdapter):
             conn.close()
 
     def _read_thread(self, snapshot: Snapshot, ref: NativeChatRef) -> Iterator[dict[str, Any]]:
+        key = (snapshot.snapshot_id, snapshot.path)
+        if self._snap_cache is not None and self._snap_cache[0] == key:
+            record = state.thread_record(
+                self._snap_cache[1], ref.native_id.removeprefix("thread:"), ref.locator
+            )
+            if record is not None:
+                yield record
+            return
         conn = self.connect(snapshot)
         try:
             record = state.thread_record(conn, ref.native_id.removeprefix("thread:"), ref.locator)
@@ -490,9 +542,20 @@ class CodexAdapter(BaseAdapter):
             return []
         edges: list[dict[str, Any]] = []
         for rel, path in self.files(snapshot):
-            first = next((obj for *_pos, obj in iter_jsonl(path) if obj is not None), None)
-            edges.extend(state.rollout_links(_native_id_for(rel, first), rel, path))
+            edges.extend(self._rollout_links(rel, path))
         return edges
+
+    def member_links(self, snapshot: Snapshot, rel: str) -> list[dict[str, Any]]:
+        """The fork edges of one rollout file (rollout directories are read by member)."""
+        if self._is_sqlite(snapshot) or self._is_history(snapshot):
+            return []
+        path = self.frozen_path(snapshot, rel)
+        return [] if path is None else self._rollout_links(rel, path)
+
+    @staticmethod
+    def _rollout_links(rel: str, path: Path) -> list[dict[str, Any]]:
+        first = next((obj for *_pos, obj in iter_jsonl(path) if obj is not None), None)
+        return list(state.rollout_links(_native_id_for(rel, first), rel, path))
 
 
 __all__ = ["CodexAdapter", "decode_item", "item_privacy"]

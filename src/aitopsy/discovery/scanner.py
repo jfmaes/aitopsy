@@ -174,24 +174,36 @@ def path_size(
     """
     target = Path(path)
     try:
-        if target.is_file():
-            return target.stat().st_size
+        st = os.lstat(target)
+        if not os.path.isdir(target):
+            return st.st_size
     except OSError:
         return 0
     total = 0
-    for count, (dirpath, dirnames, files) in enumerate(os.walk(target, followlinks=False)):
-        if count > max_files:
+    seen_dirs = 0
+    stack: list[tuple[str, str]] = [(str(target), "")]
+    while stack:
+        dirpath, prefix = stack.pop()
+        seen_dirs += 1
+        if seen_dirs > max_files:
             break
-        if admit is not None:
-            here = Path(dirpath).relative_to(target).as_posix()
-            prefix = "" if here == "." else here + "/"
-            dirnames[:] = [name for name in dirnames if admit(prefix + name)]
-            files = [name for name in files if admit(prefix + name)]
-        for name in files:
-            try:
-                total += os.lstat(os.path.join(dirpath, name)).st_size
-            except OSError:
-                continue
+        try:
+            with os.scandir(dirpath) as it:
+                for entry in it:
+                    rel = prefix + entry.name
+                    if admit is not None and not admit(rel):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, rel + "/"))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return total
 
 

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +35,7 @@ from aitopsy.policy.secret_patterns import (
     SECRET_RULES,
     USER_HOME,
     Rule,
+    needle_haystack,
 )
 from aitopsy.policy.secret_patterns import _r as _r
 from aitopsy.policy.secret_patterns import _secretish as _secretish
@@ -76,11 +77,35 @@ def check_scan_bounds(text: str) -> None:
         )
 
 
-def find_matches(text: str, rules: Sequence[Rule], *, base_priority: int = 0) -> list[Match]:
-    """Every raw rule hit (overlaps unresolved) with its priority (bounded)."""
+def find_matches(
+    text: str,
+    rules: Sequence[Rule],
+    *,
+    base_priority: int = 0,
+    disabled_rules: Collection[str] = (),
+) -> list[Match]:
+    """Every raw rule hit (overlaps unresolved) with its priority (bounded).
+
+    A rule whose ``rule_id`` is in ``disabled_rules`` is skipped (the others keep their
+    priorities); a rule whose needles ``text`` lacks cannot match and is not run.
+    """
     check_scan_bounds(text)
+    if not text or not rules:
+        return []
+    off = disabled_rules if isinstance(disabled_rules, (set, frozenset)) else frozenset(
+        disabled_rules)
     found: list[Match] = []
+    hay: str | None = None  # case-folded text, built once for the first ``needles_ci`` gate
     for offset, rule in enumerate(rules):
+        if off and rule.rule_id in off:
+            continue
+        if (rule.needles or rule.needles_ci) and not any(n in text for n in rule.needles):
+            if not rule.needles_ci:
+                continue
+            if hay is None:
+                hay = needle_haystack(text)
+            if not any(n in hay for n in rule.needles_ci):
+                continue
         for m in rule.pattern.finditer(text):
             start, end = m.span(rule.group)
             if start < 0 or start == end:
@@ -146,18 +171,21 @@ def secret_rules(*, hosts: bool = True, secrets: bool = True) -> tuple[Rule, ...
     return (CREDENTIAL_RULES if secrets else ()) + (INFRA_RULES if hosts else ())
 
 
-def detect(text: str, *, hosts: bool = True, secrets: bool = True) -> list[SecretFinding]:
+def detect(
+    text: str, *, hosts: bool = True, secrets: bool = True, disabled_rules: Collection[str] = ()
+) -> list[SecretFinding]:
     """Non-mutating scan returning resolved findings."""
     rules = secret_rules(hosts=hosts, secrets=secrets)
-    return list(apply_matches(text, find_matches(text, rules)).findings)
+    matches = find_matches(text, rules, disabled_rules=disabled_rules)
+    return list(apply_matches(text, matches).findings)
 
 
 def parameterize(
-    text: str, *, hosts: bool = True, secrets: bool = True
+    text: str, *, hosts: bool = True, secrets: bool = True, disabled_rules: Collection[str] = ()
 ) -> ParameterizationResult:
     """Irreversibly replace secrets/infra literals with stable placeholders."""
     rules = secret_rules(hosts=hosts, secrets=secrets)
-    return apply_matches(text, find_matches(text, rules))
+    return apply_matches(text, find_matches(text, rules, disabled_rules=disabled_rules))
 
 
 def redaction_events(

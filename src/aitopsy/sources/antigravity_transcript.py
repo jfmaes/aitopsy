@@ -54,13 +54,32 @@ _STOPPED = frozenset({"cancelled", "canceled", "aborted", "interrupted", "killed
 
 def is_skipped_brain_rel(rel: str) -> bool:
     """True for noisy generated scratch/step files inside an Antigravity brain tree."""
-    norm = f"/{rel.strip('/')}"
-    if "/scratch/" in norm:
+    return not is_admitted_brain_member(rel)
+
+
+def is_admitted_brain_member(rel: str) -> bool:
+    """Fast directory/file pruner for Antigravity ``brain/`` trees.
+
+    Prunes ``scratch/`` and everything under ``.system_generated/`` except
+    ``.system_generated/logs/{transcript,transcript_full}.jsonl`` before descending.
+    """
+    clean = rel.strip("/")
+    if not clean:
         return True
-    return "/.system_generated/" in norm and not norm.endswith((
-        "/.system_generated/logs/transcript.jsonl",
-        "/.system_generated/logs/transcript_full.jsonl",
-    ))
+    parts = clean.split("/")
+    if "scratch" in parts:
+        return False
+    if ".system_generated" in parts:
+        idx = parts.index(".system_generated")
+        rest = parts[idx + 1 :]
+        if not rest:
+            return True
+        if rest[0] != "logs":
+            return False
+        if len(rest) == 1:
+            return True
+        return len(rest) == 2 and rest[1] in ("transcript.jsonl", "transcript_full.jsonl")
+    return True
 
 
 def _host_cwd(obj: dict[str, Any]) -> str | None:
@@ -446,4 +465,4 @@ def read_transcript_files(
             seq += 1
 
 
-__all__ = ["is_skipped_brain_rel", "read_transcript_files"]
+__all__ = ["is_admitted_brain_member", "is_skipped_brain_rel", "read_transcript_files"]

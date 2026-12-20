@@ -76,12 +76,17 @@ def session_rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
 
 def session_info(conn: sqlite3.Connection, tables: set[str], sid: str) -> dict[str, Any]:
     """Session metadata from ``session_v2`` (preferred) or the legacy ``session`` table."""
+    wanted = ("title", "directory", "parent_id", "fork_session_id", "model")
     for table in ("session_v2", "session"):
         if table not in tables:
             continue
-        for row in session_rows(conn, table):
-            if str(row["id"]) == sid:
-                return row
+        cols = set(column_names(conn, table))
+        select = ", ".join(c if c in cols else f"NULL AS {c}" for c in wanted)
+        row = conn.execute(
+            f"SELECT id, {select} FROM {table} WHERE id = ? LIMIT 1", (sid,)
+        ).fetchone()
+        if row is not None:
+            return {k: row[k] for k in ("id", *wanted)}
     return {}
 
 

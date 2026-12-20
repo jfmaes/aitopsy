@@ -246,6 +246,7 @@ def normalize_batch(
     secrets: bool = True, created_at: str = "1970-01-01T00:00:00Z",
     repeated_hashes: frozenset[str] = frozenset(),
     bound: Mapping[str, str | None] | None = None,
+    skip_secret_scan: bool = False,
 ) -> NormalizedBatch:
     """Normalize raw conversations from any number of stores into canonical evidence.
 
@@ -287,7 +288,12 @@ def normalize_batch(
             text, kind, meta, sanitized = _prepare_turn(
                 turn, authorship, compact=compact, hosts=hosts, secrets=secrets
             )
-            if (not secrets or not hosts) and not secrets and _has_raw_secret(text, meta):
+            if (
+                not skip_secret_scan
+                and (not secrets or not hosts)
+                and not secrets
+                and _has_raw_secret(text, meta)
+            ):
                 cur = labels[conv.conv_id]
                 if cur.lane is not PrivacyLane.PRIVATE:
                     labels[conv.conv_id] = TaintLabel(

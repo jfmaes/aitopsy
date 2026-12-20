@@ -16,6 +16,7 @@ native session ids are listed once (v2 rows win).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -346,10 +347,46 @@ class OpenCodeAdapter(BaseAdapter):
             conn.close()
         return [refs[k] for k in sorted(refs)], []
 
-    def _sqlite_read(self, snapshot: Snapshot, ref: NativeChatRef) -> Iterator[dict[str, Any]]:
+    def open_snapshot_cache(self, snapshot: Snapshot) -> None:
+        if not self._is_sqlite(snapshot):
+            return
+        key = (snapshot.snapshot_id, snapshot.path)
+        cache = getattr(self, "_snap_cache", None)
+        if cache is not None and cache[0] == key:
+            return
+        self.close_snapshot_cache()
         conn = self.connect(snapshot)
         try:
             tables = set(table_names(conn))
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+            raise
+        self._snap_cache = (key, conn, tables)
+
+    def close_snapshot_cache(self) -> None:
+        cache = getattr(self, "_snap_cache", None)
+        if cache is not None:
+            with contextlib.suppress(sqlite3.Error):
+                cache[1].close()
+            self._snap_cache = None
+
+    def _sqlite_read(self, snapshot: Snapshot, ref: NativeChatRef) -> Iterator[dict[str, Any]]:
+        key = (snapshot.snapshot_id, snapshot.path)
+        cache = getattr(self, "_snap_cache", None)
+        if cache is not None and cache[0] == key:
+            conn, tables = cache[1], cache[2]
+            own_conn = False
+        else:
+            conn = self.connect(snapshot)
+            own_conn = True
+            try:
+                tables = set(table_names(conn))
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+                raise
+        try:
             session = v2.session_info(conn, tables, ref.native_id)
             if v2.has_v2_messages(conn, tables, ref.native_id):
                 yield from v2.v2_records(conn, ref.native_id, session)
@@ -403,7 +440,8 @@ class OpenCodeAdapter(BaseAdapter):
                         seq += 1
                         yield rec
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
 
     # -- ABI hooks ---------------------------------------------------------------------
     @staticmethod

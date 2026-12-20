@@ -211,7 +211,7 @@ class PgVectorSink(VectorSinkBase):
 
 
 class LanceDbSink(VectorSinkBase):
-    """Embedded LanceDB table (``uv sync --extra lancedb``)."""
+    """Embedded or remote (S3/Azure/LAN) LanceDB table (``uv sync --extra lancedb``)."""
 
     def __init__(
         self,
@@ -222,20 +222,34 @@ class LanceDbSink(VectorSinkBase):
         sink_id: str = "lancedb",
         lanes: tuple[PrivacyLane, ...] | None = None,
         privacy: PrivacyConfig | None = None,
+        storage_options: dict[str, str] | None = None,
+        private_authorized: bool = False,
     ) -> None:
         self._lancedb = require("lancedb", "lancedb")
         self.uri = uri
+        self.storage_options = dict(storage_options) if storage_options else {}
         remote = uri_is_remote(uri)
         self.destination = uri_destination(uri) if remote else "sink://lancedb/local"
         self.privacy = privacy or PrivacyConfig()
         self.embedder = embedder
-        intrinsic = (PrivacyLane.CLOUD,) if remote else LOCAL_LANES
-        permitted = intrinsic if remote else (PrivacyLane.CLOUD, *LOCAL_LANES)
+        if remote and not private_authorized:
+            intrinsic: tuple[PrivacyLane, ...] = (PrivacyLane.CLOUD,)
+            permitted: tuple[PrivacyLane, ...] = intrinsic
+        else:
+            intrinsic = LOCAL_LANES
+            permitted = (PrivacyLane.CLOUD, *LOCAL_LANES)
         lanes = intrinsic if lanes is None else narrow_lanes(lanes, permitted, "lancedb")
         self.table_name = ident(table, "lancedb table")
         self.sink_id = sink_id
         self.capabilities = SinkCapabilities(readback=True, retrieval=True, lanes=lanes)
-        self._db = self._lancedb.connect(uri)
+        if remote and private_authorized:
+            from aitopsy.sinks.vector_common import check_lancedb_private_proxy_guard
+
+            check_lancedb_private_proxy_guard(uri, self.storage_options)
+        if self.storage_options:
+            self._db = self._lancedb.connect(uri, storage_options=self.storage_options)
+        else:
+            self._db = self._lancedb.connect(uri)
 
     def _table(self, seed: dict[str, Any] | None = None) -> Any:
         if self.table_name in self._db.table_names():

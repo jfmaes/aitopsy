@@ -9,11 +9,20 @@ intact. Reserved/documentation email domains and service addresses (``git@``,
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from enum import StrEnum
 
 from aitopsy.domain.policy import ParameterizationResult, SecretKind
 from aitopsy.errors import PolicyBlockedError
-from aitopsy.policy.secrets import Rule, apply_matches, find_matches, secret_rules
+from aitopsy.policy.secrets import (
+    CREDENTIAL_RULES,
+    HOST_RULES,
+    INFRA_CORE_RULES,
+    Rule,
+    apply_matches,
+    find_matches,
+    secret_rules,
+)
 
 MAX_SANITIZE_PASSES = 4
 
@@ -107,6 +116,7 @@ PII_RULES: tuple[Rule, ...] = (
         re.compile(r"(?<![\w.%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b"),
         EMAIL,
         validator=_personal_email,
+        needles=("@",),
     ),
     Rule(
         "iban",
@@ -128,12 +138,14 @@ PII_RULES: tuple[Rule, ...] = (
         re.compile(r"(?<![\w.\-])\d{3}-\d{2}-\d{4}(?![\w-]|\.\d)"),
         NATIONAL_ID,
         validator=_ssn_ok,
+        needles=("-",),
     ),
     Rule(
         "be_national_number",
         PiiKind.NATIONAL_ID,
         re.compile(r"(?<![\w.])\d{2}\.\d{2}\.\d{2}-\d{3}\.\d{2}(?![\w.])"),
         NATIONAL_ID,
+        needles=("-",),
     ),
     Rule(
         "uk_ni_number",
@@ -147,6 +159,7 @@ PII_RULES: tuple[Rule, ...] = (
         re.compile(r"(?<![\w+])\+\d{1,3}(?:[ .\-]?\(?\d{1,4}\)?){2,5}(?![\w.]\d|\d)"),
         PHONE,
         validator=_phone_ok,
+        needles=("+",),
     ),
     Rule(
         "phone_nanp",
@@ -167,28 +180,41 @@ def scrub_pii(text: str) -> ParameterizationResult:
     return apply_matches(text, find_matches(text, PII_RULES))
 
 
+def all_rule_ids() -> tuple[str, ...]:
+    """Every ``rule_id`` :func:`sanitize` can apply (what ``disabled_rules`` may name)."""
+    rules = CREDENTIAL_RULES + INFRA_CORE_RULES + HOST_RULES + PII_RULES
+    return tuple(dict.fromkeys(rule.rule_id for rule in rules))
+
+
 def _sanitize_once(
-    text: str, *, hosts: bool = True, secrets: bool = True
+    text: str, *, hosts: bool = True, secrets: bool = True, disabled_rules: Collection[str] = ()
 ) -> ParameterizationResult:
     """Single-pass secrets + PII parameterization (findings use input offsets)."""
     if not hosts and not secrets:
         return ParameterizationResult(text, (), ())
     rules = secret_rules(hosts=hosts, secrets=secrets)
-    matches = find_matches(text, rules)
+    matches = find_matches(text, rules, disabled_rules=disabled_rules)
     if secrets:
-        matches += find_matches(text, PII_RULES, base_priority=len(rules))
+        matches += find_matches(
+            text, PII_RULES, base_priority=len(rules), disabled_rules=disabled_rules)
     return apply_matches(text, matches)
 
 
-def sanitize(text: str, *, hosts: bool = True, secrets: bool = True) -> ParameterizationResult:
-    """Convergent secrets + PII parameterization (bounded fixed point, fail-closed)."""
-    first = _sanitize_once(text, hosts=hosts, secrets=secrets)
+def sanitize(
+    text: str, *, hosts: bool = True, secrets: bool = True, disabled_rules: Collection[str] = ()
+) -> ParameterizationResult:
+    """Convergent secrets + PII parameterization (bounded fixed point, fail-closed).
+
+    ``disabled_rules`` names rules (see :func:`all_rule_ids`) left out of every pass.
+    """
+    off = frozenset(disabled_rules)
+    first = _sanitize_once(text, hosts=hosts, secrets=secrets, disabled_rules=off)
     if not first.findings:
         return first
     current = first.text
     all_findings = list(first.findings)
     for _ in range(MAX_SANITIZE_PASSES - 1):
-        step = _sanitize_once(current, hosts=hosts, secrets=secrets)
+        step = _sanitize_once(current, hosts=hosts, secrets=secrets, disabled_rules=off)
         if not step.findings:
             return ParameterizationResult(
                 text=current,
@@ -197,7 +223,7 @@ def sanitize(text: str, *, hosts: bool = True, secrets: bool = True) -> Paramete
             )
         all_findings.extend(step.findings)
         current = step.text
-    if _sanitize_once(current, hosts=hosts, secrets=secrets).findings:
+    if _sanitize_once(current, hosts=hosts, secrets=secrets, disabled_rules=off).findings:
         raise PolicyBlockedError(
             "text failed to converge under secret parameterization",
             details={"rule": "sanitize.non_convergent", "passes": MAX_SANITIZE_PASSES},
@@ -209,9 +235,12 @@ def sanitize(text: str, *, hosts: bool = True, secrets: bool = True) -> Paramete
     )
 
 
-def residual_findings(text: str, *, hosts: bool = True, secrets: bool = True) -> list:
+def residual_findings(
+    text: str, *, hosts: bool = True, secrets: bool = True, disabled_rules: Collection[str] = ()
+) -> list:
     """What a fresh single-pass scan would still parameterize (empty means clean)."""
-    return list(_sanitize_once(text, hosts=hosts, secrets=secrets).findings)
+    once = _sanitize_once(text, hosts=hosts, secrets=secrets, disabled_rules=disabled_rules)
+    return list(once.findings)
 
 
 __all__ = [
@@ -222,6 +251,7 @@ __all__ = [
     "PHONE",
     "PII_RULES",
     "PiiKind",
+    "all_rule_ids",
     "detect_pii",
     "iban_ok",
     "luhn_ok",

@@ -33,7 +33,7 @@ The demo builds two synthetic Claude Code sessions in a temporary folder, runs `
 
 ## Install
 
-Available on [PyPI](https://pypi.org/project/aitopsy/) (or verify the wheel against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/tag/v0.2.0)):
+Available on [PyPI](https://pypi.org/project/aitopsy/) (or verify the wheel against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/tag/v0.3.1)):
 
 ```bash
 # Recommended (uv)
@@ -55,14 +55,31 @@ pip install aitopsy
 Mirror all local coding-agent stores plus official ChatGPT, Claude.ai, Grok, Gemini, and Perplexity exports into `open/<MACHINE>/` (secret-masked, Syncthing-safe) and `hidden/<MACHINE>/` (local models, `/private`, and opted-in isolated lanes), then search across every machine and harness via MCP:
 
 ```bash
-# Export clean Markdown + daily indexes + single-file telemetry.sqlite (zero model calls)
-aitopsy transcripts --out ~/aitopsy-transcripts --json
+# Guided setup (creates starter config.toml & hide.txt; choose fast prose or full traces)
+aitopsy init
 
-# Opt into sanitized assistant reasoning traces and tool I/O (<details> + FTS5)
-aitopsy transcripts --out ~/aitopsy-transcripts --detail full --json
+# Export clean Markdown + daily indexes + single-file telemetry.sqlite (zero model calls)
+aitopsy transcripts --out ~/aitopsy-transcripts
+
+# Search your mirror instantly from the CLI (FTS5 events, --files, --summary, or --days)
+aitopsy find "timeout" --out ~/aitopsy-transcripts
+aitopsy find --summary --out ~/aitopsy-transcripts
+
+# Audit your mirror for unverified "tests pass" claims & harness error rates ($0, zero board)
+aitopsy audit-mirror --out ~/aitopsy-transcripts --html ~/aitopsy-audit.html
+
+# Wire one-shot session-end auto-refresh into Claude Code / Codex (preview first, --commit to apply)
+aitopsy hook install --target all --out ~/aitopsy-transcripts
+aitopsy hook install --target all --out ~/aitopsy-transcripts --commit
+
+# Check mirror counts, privacy config, sync backend, and agent skill in <1s
+aitopsy status --out ~/aitopsy-transcripts
 
 # Serve open/ to any MCP client (stdio or loopback HTTP + Cloudflare Zero Trust Access)
 aitopsy transcripts-mcp --root ~/aitopsy-transcripts/open --stdio
+
+# Install the bundled AI Agent Skill for Claude Code, Codex, Cursor, or OpenCode
+aitopsy skill install
 ```
 
 Configure lane routing in `~/.config/aitopsy/config.toml` (see [`examples/config.example.toml`](examples/config.example.toml)):
@@ -141,6 +158,8 @@ Full adapter matrix and snapshot methods: [docs/source-support.md](docs/source-s
 | Guide | What it covers |
 |---|---|
 | [docs/transcripts.md](docs/transcripts.md) | Stateless Markdown mirror (`open/` vs `hidden/`), `[transcripts]` config, `telemetry.sqlite` schema, multi-PC sync, `transcripts-mcp`, and known limits |
+| [docs/remote-sync.md](docs/remote-sync.md) | Optional central `aitopsy server` (`--lane open` / `private`), `push`/`pull`, S3/Azure Blob backends, and private remote LanceDB |
+| [skills/aitopsy/SKILL.md](skills/aitopsy/SKILL.md) | Bundled AI Agent Skill (`aitopsy skill install`) for Claude Code, Codex, Cursor, and OpenCode |
 | [docs/cli-and-config.md](docs/cli-and-config.md) | Every subcommand, flag, exit code (`0`–`6`), environment variable, and `config.toml` key |
 | [docs/lessons-and-loss-review.md](docs/lessons-and-loss-review.md) | Verified `lessons`, `review-loss`, `review-signals`, and `review-repeats` |
 | [docs/onboarding.md](docs/onboarding.md) | `S0`–`S10` onboarding loop, `work_pull` workers, and local GPU setup |

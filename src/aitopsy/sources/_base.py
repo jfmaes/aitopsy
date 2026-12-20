@@ -293,6 +293,43 @@ class BaseAdapter:
             document_filter=document_filter,
         )
 
+    # -- member mode (incremental transcripts) ----------------------------------------
+    #: Store kinds whose chats each live in one member file, located by its ``rel``
+    #: (``ref.locator == rel``), and whose links each member yields by itself
+    #: (:meth:`member_links`). Such a store can be re-read member by member: only the
+    #: files that changed are frozen and decoded again.
+    member_kinds: ClassVar[frozenset[str]] = frozenset()
+
+    def supports_member_mode(self, candidate: StoreCandidate) -> bool:
+        return candidate.kind in self.member_kinds and not self._listing_overridden()
+
+    def list_members(self, source_path: str | Path) -> list[tuple[str, Path]]:
+        """``(rel, path)`` of every member a snapshot of ``source_path`` would freeze, in
+        snapshot order (the bound exclusion filter applies)."""
+        from aitopsy.snapshot.jsonl_freeze import _iter_tree
+
+        problems: list[tuple[str, OSError]] = []
+        found = list(_iter_tree(Path(source_path), self.freeze_patterns,
+                                self.member_filter(source_path), problems))
+        if problems:
+            raise OSError(f"store members cannot be listed: {problems[0][0]}")
+        return found
+
+    def freeze_members(self, spec: SnapshotSpec, rels: Iterable[str]) -> Snapshot:
+        """Snapshot only the members ``rels`` of ``spec`` (with the bound filter applied)."""
+        wanted = set(rels)
+        dirs = {rel.rsplit("/", i)[0] for rel in wanted for i in range(1, rel.count("/") + 1)}
+        admit = self.member_filter(spec.source_path)
+
+        def subset(rel: str) -> bool:
+            return (rel in wanted or rel in dirs) and (admit is None or admit(rel))
+
+        return take_snapshot(spec, patterns=self.freeze_patterns, path_filter=subset)
+
+    def member_links(self, snapshot: Snapshot, rel: str) -> list[dict[str, Any]]:
+        """Link edges member ``rel`` yields by itself (:meth:`links` is their union)."""
+        return []
+
     def files(self, snapshot: Snapshot) -> list[tuple[str, Path]]:
         """Frozen ``(rel, path)`` pairs of a file/archive snapshot (sqlite: the db file)."""
         return frozen_files(snapshot)

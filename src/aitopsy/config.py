@@ -81,6 +81,8 @@ class PrivacyConfig:
     allow_cloud_egress: bool = False
     parameterize_secrets: bool = True
     parameterize_hosts: bool = True
+    # Optional rule IDs from ``aitopsy.policy.secret_patterns`` / ``pii`` to skip when scrubbing.
+    disabled_rules: list[str] = field(default_factory=list)
     private_backend: str | None = None
     cloud_allowlist: list[str] = field(default_factory=list)
     buckets: list[str] = field(default_factory=lambda: list(DEFAULT_BUCKETS))
@@ -181,8 +183,54 @@ class TranscriptsConfig:
     unknown_workspace: str | None = None
     tool_paths: str | None = None
     detail: str = "prose"
+    out: str | None = None
     local_models: list[str] = field(default_factory=list)
     hide: list[str] = field(default_factory=list)
+    private_sources: list[str] = field(default_factory=list)
+    # Whether to scrub secrets/hosts in local-only ``hidden/`` transcripts (default: true).
+    # Set to false to preserve raw passwords/tokens/IPs in private local stores.
+    scrub_hidden: bool = True
+    # Parallel worker processes for transcript mirror (0 = auto up to 24 cores, 1 = serial).
+    workers: int = 0
+
+
+SYNC_LANES: tuple[str, ...] = ("open", "private")
+
+
+@dataclass(slots=True)
+class SyncConfig:
+    CHOICES: ClassVar[dict[str, tuple[str, ...]]] = {
+        "backend": ("none", "aitopsy_server", "s3", "azure_blob", "lancedb"),
+    }
+    backend: str = "none"
+    endpoint: str | None = None
+    private_endpoint: str | None = None
+    bucket: str | None = None
+    prefix: str = "aitopsy"
+    region: str | None = None
+    account_url: str | None = None
+    credential_env: str | None = None
+    lanes: list[str] = field(default_factory=lambda: ["open"])
+    token_env: str | None = None
+    private_token_env: str | None = None
+    max_upload_mb: int = 256
+    max_expanded_mb: int = 512
+    timeout_s: float = 60.0
+
+
+@dataclass(slots=True)
+class ServerConfig:
+    CHOICES: ClassVar[dict[str, tuple[str, ...]]] = {
+        "lane": SYNC_LANES,
+    }
+    lane: str = "open"
+    host: str = "127.0.0.1"
+    port: int = 8120
+    root: str | None = None
+    token_env: str | None = None
+    machine_tokens: dict[str, str] = field(default_factory=dict)
+    max_upload_mb: int = 256
+    max_expanded_mb: int = 512
 
 
 _SECTIONS: dict[str, type] = {
@@ -193,6 +241,8 @@ _SECTIONS: dict[str, type] = {
     "utilization": UtilizationConfig,
     "onboarding": OnboardingConfig,
     "transcripts": TranscriptsConfig,
+    "sync": SyncConfig,
+    "server": ServerConfig,
 }
 
 
@@ -205,6 +255,8 @@ class AitopsyConfig:
     utilization: UtilizationConfig = field(default_factory=UtilizationConfig)
     onboarding: OnboardingConfig = field(default_factory=OnboardingConfig)
     transcripts: TranscriptsConfig = field(default_factory=TranscriptsConfig)
+    sync: SyncConfig = field(default_factory=SyncConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
     source_path: str | None = None
     sink_routes: list[SinkRouteConfig] = field(default_factory=list)
 
@@ -307,6 +359,16 @@ def _build_routes(raw: Any) -> list[SinkRouteConfig]:
 
 
 def _validate_privacy_buckets(privacy: PrivacyConfig) -> None:
+    if privacy.disabled_rules:
+        from aitopsy.policy.pii import all_rule_ids
+
+        valid = set(all_rule_ids())
+        bad_rules = sorted(set(privacy.disabled_rules) - valid)
+        if bad_rules:
+            raise ConfigError(
+                f"[privacy].disabled_rules contains unknown rule id(s): {', '.join(bad_rules)}",
+                details={"section": "privacy", "unknown": bad_rules, "allowed": sorted(valid)},
+            )
     for bucket, floor in privacy.bucket_floors.items():
         if floor not in LANES:
             raise ConfigError(
@@ -336,6 +398,66 @@ def _validate_cross_field(cfg: AitopsyConfig) -> None:
     if cfg.sources.segment_turns < 1:
         raise ConfigError("sources.segment_turns must be >= 1")
     _validate_max_trust(cfg.sources.max_trust)
+    _validate_sync_and_server(cfg.sync, cfg.server)
+
+
+def _validate_exact_origin_url(value: str, label: str) -> None:
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(value.strip())
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ConfigError(
+            f"{label} must be an exact http(s) origin URL without credentials, query, or fragment",
+            details={"section": label.split(".")[0]},
+        )
+
+
+def _validate_sync_and_server(sync: SyncConfig, server: ServerConfig) -> None:
+    bad_lanes = sorted(set(sync.lanes) - set(SYNC_LANES))
+    if bad_lanes:
+        raise ConfigError(
+            f"[sync].lanes has unknown lane(s): {', '.join(bad_lanes)}",
+            details={"section": "sync", "allowed": list(SYNC_LANES)},
+        )
+    if sync.max_upload_mb < 1:
+        raise ConfigError("sync.max_upload_mb must be >= 1")
+    if sync.max_expanded_mb < 1:
+        raise ConfigError("sync.max_expanded_mb must be >= 1")
+    if sync.timeout_s <= 0:
+        raise ConfigError("sync.timeout_s must be > 0")
+    if sync.endpoint is not None and sync.endpoint.strip():
+        _validate_exact_origin_url(sync.endpoint, "sync.endpoint")
+    if sync.private_endpoint is not None and sync.private_endpoint.strip():
+        _validate_exact_origin_url(sync.private_endpoint, "sync.private_endpoint")
+    if sync.account_url is not None and sync.account_url.strip():
+        _validate_exact_origin_url(sync.account_url, "sync.account_url")
+    if "\x00" in sync.prefix or ".." in sync.prefix.split("/"):
+        raise ConfigError("sync.prefix must not contain NUL bytes or '..' segments")
+    if server.port > 65535:
+        raise ConfigError("server.port must be within [0, 65535]")
+    if server.max_upload_mb < 1:
+        raise ConfigError("server.max_upload_mb must be >= 1")
+    if server.max_expanded_mb < 1:
+        raise ConfigError("server.max_expanded_mb must be >= 1")
+    import re
+
+    safe_mach_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    for mach, env_name in server.machine_tokens.items():
+        if not isinstance(mach, str) or not safe_mach_re.match(mach) or mach.isdigit():
+            raise ConfigError(
+                f"server.machine_tokens key {mach!r} must be a valid machine name"
+            )
+        if not isinstance(env_name, str) or not env_name.strip():
+            raise ConfigError(
+                f"server.machine_tokens.{mach} must be a non-empty environment variable name"
+            )
 
 
 TRUST_TIERS: tuple[str, ...] = (
@@ -393,14 +515,17 @@ __all__ = [
     "DEFAULT_BUCKET_FLOORS",
     "LANES",
     "ONBOARDING_STATES",
+    "SYNC_LANES",
     "TRUST_TIERS",
     "AitopsyConfig",
     "InferenceConfig",
     "OnboardingConfig",
     "PrivacyConfig",
+    "ServerConfig",
     "SinkConfig",
     "SinkRouteConfig",
     "SourcesConfig",
+    "SyncConfig",
     "TranscriptsConfig",
     "UtilizationConfig",
     "config_from_mapping",

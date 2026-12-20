@@ -28,6 +28,7 @@ _GEN_KEY = (
     r"(?i)(?<![A-Za-z0-9])(?:token|secret|passphrase|private[_-]?key|"
     r"signing[_-]?key|client[_-]?key|master[_-]?key)\b[\"']?\s*[:=]"
 )
+_GEN_KEY_NEEDLES = ("token", "secret", "passphrase", "key")
 _PLACEHOLDER_RE = re.compile(r"\$\{[^}]+\}|<[^>\r\n]+>")
 _ENV_VAR_RE = re.compile(r"\$[A-Z_][A-Z0-9_]*")
 _URL_PREFIX_RE = re.compile(r"(?i)^[a-z][a-z0-9+.\-]*://")
@@ -36,16 +37,37 @@ _CRED_SYMBOLS = frozenset("_+/=$@#%^&*~|\\[]{}<>!")
 
 @dataclass(frozen=True, slots=True)
 class Rule:
+    """One detector. ``rule_id`` is the name ``[privacy].disabled_rules`` refers to.
+
+    ``needles`` / ``needles_ci`` are an optional literal pre-gate: the regex only runs on a
+    text holding at least one of them (``needles`` case-sensitively, ``needles_ci``
+    case-insensitively, lower-case). Only list a literal that *every* match of ``pattern``
+    must contain -- a needle that a match can avoid silently disables detection.
+    """
+
     rule_id: str
     kind: Any  # SecretKind, or a PII kind enum from aitopsy.policy.pii
     pattern: re.Pattern[str]
     placeholder: str
     group: int = 0
     validator: Any = None  # optional callable(str) -> bool for checksum/prose rules
+    needles: tuple[str, ...] = ()
+    needles_ci: tuple[str, ...] = ()
 
 
 def _r(pattern: str, flags: int = 0) -> re.Pattern[str]:
     return re.compile(pattern, flags)
+
+
+# The only non-ASCII characters ``re.IGNORECASE`` matches against an ASCII letter
+# (U+0130, U+0131, U+017F, U+212A); mapping them first keeps ``needles_ci`` exact.
+_CI_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
+
+
+def needle_haystack(text: str) -> str:
+    """``text`` folded so a lower-case ``needles_ci`` literal is found wherever
+    ``re.IGNORECASE`` could match it."""
+    return text.lower() if text.isascii() else text.translate(_CI_FOLD).lower()
 
 
 def _secretish(value: str) -> bool:
@@ -98,12 +120,14 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
             r"[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----"
         ),
         PRIVATE_KEY,
+        needles=("-----BEGIN ",),
     ),
     Rule(
         "putty_private_key",
         SecretKind.PRIVATE_KEY,
         _r(r"PuTTY-User-Key-File-\d+:[\s\S]*?Private-MAC: [0-9a-f]+"),
         PRIVATE_KEY,
+        needles=("PuTTY-User-Key-File-",),
     ),
     Rule(
         "connection_string_password",
@@ -114,6 +138,7 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         ),
         DB_PASSWORD,
         group=1,
+        needles=("://",),
     ),
     Rule(
         "basic_auth_header",
@@ -121,6 +146,7 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         _r(r"(?i)\bAuthorization:\s*Basic\s+([A-Za-z0-9+/]{12,}=*)"),
         BEARER_TOKEN,
         group=1,
+        needles_ci=("authorization:",),
     ),
     Rule(
         "bearer_header",
@@ -129,33 +155,50 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         BEARER_TOKEN,
         group=1,
         validator=_bearerish,
+        needles_ci=("bearer",),
     ),
     Rule(
         "jwt",
         SecretKind.TOKEN,
         _r(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
         BEARER_TOKEN,
+        needles=(".eyJ",),
     ),
     Rule(
         "github_token",
         SecretKind.TOKEN,
         _r(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b"),
         API_KEY,
+        needles=("ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
     ),
-    Rule("github_pat", SecretKind.TOKEN, _r(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), API_KEY),
-    Rule("aws_access_key_id", SecretKind.API_KEY, _r(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), API_KEY),
+    Rule(
+        "github_pat",
+        SecretKind.TOKEN,
+        _r(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+        API_KEY,
+        needles=("github_pat_",),
+    ),
+    Rule(
+        "aws_access_key_id",
+        SecretKind.API_KEY,
+        _r(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        API_KEY,
+        needles=("AKIA", "ASIA"),
+    ),
     Rule(
         "aws_secret_access_key",
         SecretKind.API_KEY,
         _r(r"(?i)aws_secret_access_key\s*[=:]\s*[\"']?([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])"),
         API_KEY,
         group=1,
+        needles_ci=("aws_secret_access_key",),
     ),
     Rule(
         "gcp_api_key",
         SecretKind.API_KEY,
         _r(r"\bAIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])"),
         API_KEY,
+        needles=("AIza",),
     ),
     Rule(
         "azure_account_key",
@@ -163,35 +206,56 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         _r(r"(?i)\b(?:AccountKey|SharedAccessKey)=([A-Za-z0-9+/=]{30,})"),
         API_KEY,
         group=1,
+        needles_ci=("accountkey=", "sharedaccesskey="),
     ),
     Rule(
         "openai_style_key",
         SecretKind.API_KEY,
         _r(r"\bsk-(?:proj-|ant-(?:api\d\d-)?|svcacct-)?[A-Za-z0-9_\-]{20,}"),
         API_KEY,
+        needles=("sk-",),
     ),
-    Rule("slack_token", SecretKind.TOKEN, _r(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"), API_KEY),
+    Rule(
+        "slack_token",
+        SecretKind.TOKEN,
+        _r(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
+        API_KEY,
+        needles=("xox",),
+    ),
     Rule(
         "slack_webhook",
         SecretKind.TOKEN,
         _r(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_\-]+"),
         API_KEY,
+        needles=("https://hooks.slack.com/services/",),
     ),
     Rule(
-        "stripe_key", SecretKind.API_KEY, _r(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"), API_KEY
+        "stripe_key",
+        SecretKind.API_KEY,
+        _r(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
+        API_KEY,
+        needles=("_live_", "_test_"),
     ),
     Rule(
         "gitlab_pat",
         SecretKind.TOKEN,
         _r(r"\bglpat-[A-Za-z0-9_.\-]{20,}(?<![.])"),
         API_KEY,
+        needles=("glpat-",),
     ),
-    Rule("huggingface_token", SecretKind.TOKEN, _r(r"\bhf_[A-Za-z0-9]{20,}\b"), API_KEY),
+    Rule(
+        "huggingface_token",
+        SecretKind.TOKEN,
+        _r(r"\bhf_[A-Za-z0-9]{20,}\b"),
+        API_KEY,
+        needles=("hf_",),
+    ),
     Rule(
         "gcp_oauth_token",
         SecretKind.TOKEN,
         _r(r"\bya29\.[A-Za-z0-9_\-.]{20,}(?<![.])"),
         BEARER_TOKEN,
+        needles=("ya29.",),
     ),
     Rule(
         "npm_auth_token",
@@ -199,6 +263,7 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         _r(r"(?i)_authToken\s*[:=]\s*[\"']?(?!\$[A-Z_][A-Z0-9_]*\b)((?:\$(?!\{)|[^\s\"'$<>{}]){12,})"),
         API_KEY,
         group=1,
+        needles_ci=("_authtoken",),
     ),
     Rule(
         "assignment_secret",
@@ -211,6 +276,7 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         PASSWORD,
         group=1,
         validator=_secretish,
+        needles_ci=("api", "secret", "token", "pass", "pwd"),
     ),
     Rule(
         "generic_token_assignment",
@@ -219,6 +285,7 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         PASSWORD,
         group=1,
         validator=_token_secretish,
+        needles_ci=_GEN_KEY_NEEDLES,
     ),
     Rule(
         "generic_token_assignment",
@@ -227,6 +294,7 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         PASSWORD,
         group=1,
         validator=_token_secretish,
+        needles_ci=_GEN_KEY_NEEDLES,
     ),
     Rule(
         "generic_token_assignment",
@@ -235,6 +303,7 @@ CREDENTIAL_RULES: tuple[Rule, ...] = (
         PASSWORD,
         group=1,
         validator=_token_secretish,
+        needles_ci=_GEN_KEY_NEEDLES,
     ),
 )
 
@@ -250,6 +319,7 @@ INFRA_CORE_RULES: tuple[Rule, ...] = (
             rf"|169\.254\.{_OCTET}\.{_OCTET})(?!\d|\.\d)"
         ),
         PRIVATE_IP,
+        needles=("10.", "172.", "192.168.", "100.", "169.254."),
     ),
     Rule(
         "ipv6_ula",
@@ -259,6 +329,7 @@ INFRA_CORE_RULES: tuple[Rule, ...] = (
             r"(?:/\d{1,3})?(?![0-9a-f:/])"
         ),
         PRIVATE_IP,
+        needles_ci=("fd", "fc"),
     ),
     Rule(
         "wsl_home_path",
@@ -269,12 +340,14 @@ INFRA_CORE_RULES: tuple[Rule, ...] = (
             r"(?:\\{1,2}|/)(?!<)[A-Za-z0-9._\-]+"
         ),
         USER_HOME,
+        needles_ci=("wsl",),
     ),
     Rule(
         "windows_home_path",
         SecretKind.PERSONAL_PATH,
         _r(r"(?i)\b[A-Z]:(?:\\\\?|/)Users(?:\\\\?|/)(?!<)[A-Za-z0-9._\-]+"),
         USER_HOME,
+        needles_ci=("users",),
     ),
     Rule(
         "posix_home_path",
@@ -284,6 +357,7 @@ INFRA_CORE_RULES: tuple[Rule, ...] = (
             r"|/root(?![A-Za-z0-9._\-]))|~[a-zA-Z_][a-zA-Z0-9._\-]*(?=/))"
         ),
         USER_HOME,
+        needles=("/home/", "/Users/", "/root", "~"),
     ),
 )
 
@@ -296,6 +370,7 @@ HOST_RULES: tuple[Rule, ...] = (
             r"(?:localdomain|local|lan|internal|corp|intranet|home\.arpa|ts\.net|home(?!\s*\())\b"
         ),
         PRIVATE_HOST,
+        needles_ci=(".local", ".lan", ".internal", ".corp", ".intranet", ".home", ".ts.net"),
     ),
 )
 

@@ -784,7 +784,20 @@ An integration can invoke one incremental check at the end of a session.
 
 ```text
 aitopsy hook session-end [--store ID] [--harness ID] [--backend MODE] [--json]
+aitopsy hook mirror [--out DIR] [--machine NAME] [--harness ID] [--push] [--lane {open,private}] [--detach] [--json]
+aitopsy hook {install,uninstall} [--target {claude,codex,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--dir DIR] [--commit] [--json]
 ```
+
+`hook mirror` is a zero-daemon one-shot session-end hook that refreshes the transcript mirror
+strictly via the warm incremental cache (`require_warm=True`, exiting `0` with `skipped: "cold"`
+or `skipped: "busy"` instead of ever blocking or triggering a cold rebuild). With `--push`, it
+pushes the lane only when the generation digest changed (if a push fails, `push_error` is
+reported cleanly and will retry on the next generation change or manual `aitopsy push`); with
+`--detach`, it launches one short-lived detached child and returns immediately. `hook install`
+and `hook uninstall` wire or remove `aitopsy hook mirror --detach` in Claude Code
+(`~/.claude/settings.json`) and/or Codex (`~/.codex/hooks.json`) under `hooks.Stop` —
+preview-only by default, writing only with `--commit` and preserving all unrelated user hooks.
+Neither hook reads stdin.
 
 In pull mode, `AWAITING_WORKERS` means the input is staged. Process the packs
 and run the same check again to finalize it. A conversation that arrived after
@@ -832,6 +845,58 @@ that recorded them and the current reader's permissions. It omits questions with
 missing or disputed support, unreadable workspace information or a withdrawn
 source. It also skips a question that would have to be cut short to fit the
 briefing. A hidden question can still be open on the local board.
+
+### `init`, `status`, `find`, `audit-mirror`, `skill`
+
+```text
+aitopsy init [--mirror-dir DIR] [--config-out FILE] [--root DIR]... [--detail {prose,full}] [--force] [--json]
+aitopsy status [--out DIR] [--scan] [--root DIR]... [--json]
+aitopsy find [QUERY] [--out DIR] [--lane {open,hidden}] [--files | --summary | --days]
+             [--project TEXT] [--harness NAME] [--machine NAME] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+             [--role ROLE] [--tool NAME] [--skill NAME] [--mcp-server NAME] [--model TEXT]
+             [--errors] [--include-delegated] [--limit N] [--offset N] [--json]
+aitopsy audit-mirror [--out DIR] [--lane {open,hidden}] [--project TEXT] [--harness NAME]
+                     [--machine NAME] [--model TEXT] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+                     [--include-delegated] [--limit N] [--html FILE] [--json]
+aitopsy skill {show,install} [--target {agents,claude,codex,cursor}] [--dir DIR] [--force] [--json]
+```
+
+- **`init`** creates a starter `config.toml` (0600) and `hide.txt` and probes local harnesses.
+  When interactive and `--detail` is omitted, it asks whether to default to fast `prose` or
+  `full` command/tool traces. Symlinked existing configs are reported as `exists` without error;
+  `--force` only overwrites an unmodified starter template and refuses files with custom rules.
+- **`status`** reads mirror manifests and cached export metadata in sub-second time by default,
+  reports the active `config.toml` origin (`flag`, `env`, or `default`) and symlink target,
+  warns when any isolation mode is set to `"open"`, and lists installed AI agent skills. Pass
+  `--scan` (or `--root DIR`) to probe live local harness stores.
+- **`find`** queries exported transcript mirrors read-only (`open/` by default; `--lane hidden`
+  locally only). By default it runs instant SQLite FTS5 event search (falling back to Markdown
+  search when no `telemetry.sqlite` exists); `--files` searches Markdown directly, `--summary`
+  shows aggregated harness/model/tool/error rollups, and `--days` lists daily index files.
+- **`audit-mirror`** runs a read-only crime-scene audit directly over exported `telemetry.sqlite`
+  mirrors (zero LLM calls, zero board setup): flags unverified completion claims using the same
+  `DONE_CLAIM_RE` + `verification_gap` rules as Tier-0 `D10` and `aitopsy lessons`, and prints
+  per-harness/per-model reliability scorecards with `(machine, conv_id, rel_path, turn_index)`
+  references only (no excerpts or raw commands). Pass `--html FILE` to write a self-contained,
+  zero-CDN HTML crime-scene report (written `0600` when `--lane hidden`).
+- **`skill`** prints (`show`) or installs (`install`) the bundled AI Agent Skill (`SKILL.md`).
+
+### `server`, `push`, `pull`
+
+```text
+aitopsy server [--lane {open,private}] [--root DIR] [--host HOST] [--port PORT]
+               [--token-env ENV] [--cf-access-config FILE] [--allowed-host HOST]...
+               [--allow-unauthenticated-loopback]
+aitopsy push --root DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azure_blob}]
+             [--endpoint URL] [--bucket NAME] [--prefix PREFIX] [--token-env ENV]
+             [--machine NAME] [--withdraw] [--allow-isolated-open] [--dry-run] [--json]
+aitopsy pull --out DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azure_blob}]
+             [--endpoint URL] [--bucket NAME] [--prefix PREFIX] [--token-env ENV]
+             [--machine NAME] [--dry-run] [--json]
+```
+
+See [remote-sync.md](remote-sync.md) for authentication, exact-origin egress enforcement,
+`--withdraw` erasure guards, `--allow-isolated-open`, and S3/Azure Blob options.
 
 ### `liveness`, `interventions`, `replay`, `adapter`
 
@@ -892,6 +957,7 @@ belong in this file. A fully commented example lives at
 | `personal_lane` | str | `"private"` | `local_only`, `private`. |
 | `allow_cloud_egress` | bool | `false` | Master switch for any cloud backend or sink. |
 | `parameterize_secrets` | bool | `true` | Replace credentials with placeholders; `false` retains raw credentials strictly on the `private` lane (cloud egress still scrubs unconditionally). |
+| `disabled_rules` | list[str] | `[]` | Specific secret/PII rule IDs from `secret_patterns.py` to skip during masking (unknown IDs fail config validation with exit `2`). |
 | `parameterize_hosts` | bool | `true` | Replace infrastructure literals (hosts, private IPs, home paths) except where disabled on `local_only`/`private` lanes (cloud egress still scrubs unconditionally). |
 | `private_backend` | str? | unset | A non-loopback endpoint trusted as private (e.g. `https://gpu.example.com/v1`). A URL entry matches by parsed origin (scheme, host, port) + path prefix; a bare host matches exactly. |
 | `cloud_allowlist` | list[str] | `[]` | When non-empty, cloud egress is limited to these entries. A bare host matches that host and its subdomains; a URL entry must match the exact origin and path prefix. Redirects are always refused. |
@@ -1008,6 +1074,10 @@ re-checks bucket eligibility (`route.bucket_not_eligible`), lane
 | `unknown_workspace` | str? | unset | `skip`, `hidden`, `open`. Policy for chats with no workspace on record (e.g. web exports); inherits effective `isolated` when unset (overridden by `--unknown-workspace`). |
 | `tool_paths` | str? | unset | `skip`, `hidden`, `open`. Policy for ordinary-workspace chats whose tool calls touched an excluded or restricted path; inherits effective `isolated` when unset (overridden by `--tool-paths`). |
 | `detail` | str | `"prose"` | `prose`, `full`. Default detail level for `aitopsy transcripts` (overridden by `--detail`). |
+| `out` | str? | unset | Default mirror directory used by `aitopsy hook mirror` when `--out` is omitted. |
+| `scrub_hidden` | bool | `true` | Scrub secrets/PII in local-only `hidden/` transcripts too (`false` retains raw credentials in `hidden/` while `open/` stays scrubbed). |
+| `workers` | int | `0` | Multi-process worker count for `aitopsy transcripts` (`0` = auto; `1` = serial). |
+| `private_sources` | list[str] | `[]` | Harness IDs (e.g. `["opencode"]`) routed unconditionally to `hidden/`. |
 | `local_models` | list[str] | `[]` | Wildcard patterns for models you run yourself (kept in `hidden/`; merged additively with `hide.txt` `model:` lines). |
 | `hide` | list[str] | `[]` | Conversation, project, or workspace globs kept in `hidden/` (merged additively with `hide.txt`). |
 
