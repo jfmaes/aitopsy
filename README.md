@@ -33,7 +33,7 @@ The demo builds two synthetic Claude Code sessions in a temporary folder, runs `
 
 ## Install
 
-Available on [PyPI](https://pypi.org/project/aitopsy/) (or verify the wheel against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/tag/v0.3.1)):
+Available on [PyPI](https://pypi.org/project/aitopsy/) (or verify the wheel against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/tag/v0.3.2)):
 
 ```bash
 # Recommended (uv)
@@ -68,7 +68,7 @@ aitopsy find --summary --out ~/aitopsy-transcripts
 # Audit your mirror for unverified "tests pass" claims & harness error rates ($0, zero board)
 aitopsy audit-mirror --out ~/aitopsy-transcripts --html ~/aitopsy-audit.html
 
-# Wire one-shot session-end auto-refresh into Claude Code / Codex (preview first, --commit to apply)
+# Wire one-shot session-end auto-refresh into Claude, Codex, Antigravity, Cursor & Grok Build
 aitopsy hook install --target all --out ~/aitopsy-transcripts
 aitopsy hook install --target all --out ~/aitopsy-transcripts --commit
 

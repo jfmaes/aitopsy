@@ -323,8 +323,18 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
                  help="mirror/install: lane to push when --push is set (default: open)"),
             _opt("--detach", action="store_true",
                  help="mirror: launch one-shot detached refresh and return immediately"),
-            _opt("--target", choices=("claude", "codex", "all"), default="claude",
-                 help="install/uninstall: target harness config (default: claude)"),
+            _opt(
+                "--protocol",
+                choices=("default", "antigravity", "cursor"),
+                default="default",
+                help="mirror: emit harness-native Stop hook JSON stdout (antigravity/cursor)",
+            ),
+            _opt(
+                "--target",
+                choices=("claude", "codex", "antigravity", "cursor", "grok", "all"),
+                default="claude",
+                help="install/uninstall: target harness config (default: claude)",
+            ),
             _opt("--commit", action="store_true",
                  help="install/uninstall: write changes (preview-only unless --commit is set)"),
             _opt("--dir", dest="dir", default=None, metavar="DIR",
@@ -1187,6 +1197,18 @@ def run(
         if handler is None:
             raise CommandNotImplementedError(f"`aitopsy {command}` has no handler")
         result = handler(args, ctx) or {}
+        protocol = getattr(args, "protocol", "default")
+        if (
+            command == "hook"
+            and getattr(args, "action", None) == "mirror"
+            and protocol != "default"
+        ):
+            # Harness-native strict JSON stdout contract for Antigravity / Cursor Stop hooks
+            if protocol == "antigravity":
+                out.write('{"decision": ""}\n')
+            else:
+                out.write("{}\n")
+            return int(ExitCode.OK)
         _emit_success(command, result, as_json, out)
         return int(ExitCode.OK)
     except AitopsyError as exc:

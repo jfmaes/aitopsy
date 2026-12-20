@@ -1,6 +1,6 @@
 [project]
 name = "aitopsy"
-version = "0.3.1"
+version = "0.3.2"
 description = "Local flight recorder and cross-harness transcript mirror for AI coding agents. Zero runtime dependencies."
 readme = "README.md"
 license = "MIT"

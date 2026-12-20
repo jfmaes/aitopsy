@@ -79,7 +79,7 @@ aitopsy report --tier0 --json
 # Refresh local mirror (incremental per-chat cache when warm)
 aitopsy transcripts --out ~/aitopsy-transcripts --json
 
-# Wire zero-daemon session-end hook into Claude Code / Codex (preview by default; --commit writes)
+# Wire zero-daemon Stop hook into Claude, Codex, Antigravity, Cursor & Grok Build (--commit writes)
 aitopsy hook install --target all --out ~/aitopsy-transcripts --json
 aitopsy hook install --target all --out ~/aitopsy-transcripts --commit --json
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.2 (2026-12-20)
+
+First-class lifecycle hook support for Antigravity, Cursor, and Grok Build alongside Claude Code
+and Codex, with harness-native stdout protocol compliance and Windows `cmd /c` quoting.
+
+### Multi-harness hook installer
+- `aitopsy hook install` / `uninstall` now supports `--target {claude,codex,antigravity,cursor,grok,all}`:
+  - **Antigravity:** `~/.gemini/config/hooks.json` (named top-level `"aitopsy-mirror"` with flat
+    `Stop` handler list and `--protocol=antigravity` emitting strict protojson `{"decision": ""}`).
+  - **Cursor:** `~/.cursor/hooks.json` (`version: 1`, lowercase `hooks.stop`, `--protocol=cursor`
+    emitting strict `{}`).
+  - **Grok Build:** `~/.grok/hooks/aitopsy-mirror.json` (standalone grouped `hooks.Stop` file,
+    cleanly deleted on uninstall when empty).
+  - `--target all` auto-detects installed harness directories on disk instead of creating empty
+    dotdirs for unused harnesses.
+- `aitopsy hook mirror --protocol {default,antigravity,cursor}` emits exact harness-native Stop
+  JSON on stdout when invoked by Antigravity or Cursor.
+- Windows `cmd /c` double-quoting via `subprocess.list2cmdline` on native Windows hosts.
+
 ## 0.3.1 (2026-12-19)
 
 This release adds cold-equivalent incremental transcript refresh, mirror-native crime-scene

@@ -5,10 +5,20 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
 from aitopsy import cli
+
+
+def _split_cmd(cmd: str) -> list[str]:
+    if os.name == "nt":
+        return [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == '"' == tok[-1] else tok
+            for tok in shlex.split(cmd, posix=False)
+        ]
+    return shlex.split(cmd, posix=True)
 
 
 def _run_cli(*argv: str) -> tuple[int, str, str]:
@@ -101,10 +111,8 @@ def test_hook_install_preview_commit_idempotent_and_uninstall_preserves_user_hoo
     assert len(after_claude["hooks"]["SessionStart"]) == 1
     assert len(after_claude["hooks"]["Stop"]) == 2
     assert after_claude["hooks"]["Stop"][0]["hooks"][0]["command"] == "echo custom-stop"
-    import shlex
-
     installed_cmd = after_claude["hooks"]["Stop"][1]["hooks"][0]["command"]
-    tokens = shlex.split(installed_cmd)
+    tokens = _split_cmd(installed_cmd)
     assert tokens[:4] == ["aitopsy", "hook", "mirror", "--detach"]
     assert f"--out={mirror.resolve()}" in tokens
 
@@ -200,8 +208,6 @@ def test_hook_install_resolves_relative_paths_and_preserves_hint_flags(
     tmp_path: Path, monkeypatch
 ) -> None:
     """Relative --out, --config, and --state-dir MUST be written as absolute paths."""
-    import shlex
-
     monkeypatch.chdir(tmp_path)
     cfg = tmp_path / "rel.toml"
     cfg.write_text('[transcripts]\nout = "./cfg-mirror"\n', encoding="utf-8")
@@ -216,7 +222,7 @@ def test_hook_install_resolves_relative_paths_and_preserves_hint_flags(
     assert code == 0, out
     data = json.loads(out)["data"]
     cmd = data["command"]
-    tokens = shlex.split(cmd)
+    tokens = _split_cmd(cmd)
     parsed = cli.build_parser().parse_args(tokens[1:])
     assert Path(parsed.out).is_absolute()
     assert Path(parsed.out) == (tmp_path / "mirror-rel").resolve()
@@ -231,3 +237,145 @@ def test_hook_install_resolves_relative_paths_and_preserves_hint_flags(
     assert str(base.resolve()) in hint
     assert str((tmp_path / "mirror-rel").resolve()) in hint
     assert "--push" in hint and "--commit" in hint
+
+    # Relative [transcripts].out from config file (no --out CLI flag) also resolves absolute
+    code_cfg, out_cfg, _ = _run_cli(
+        "--config", "rel.toml",
+        "hook", "install", "--target", "claude", "--dir", str(base), "--json",
+    )
+    assert code_cfg == 0, out_cfg
+    cfg_cmd = json.loads(out_cfg)["data"]["command"]
+    cfg_parsed = cli.build_parser().parse_args(_split_cmd(cfg_cmd)[1:])
+    assert Path(cfg_parsed.out) == (tmp_path / "cfg-mirror").resolve()
+
+
+def test_hook_install_antigravity_cursor_grok_and_all_autodetect(tmp_path: Path) -> None:
+    """Antigravity, Cursor, and Grok Build targets match each harness's native hook schema."""
+    base = tmp_path / "home"
+    (base / ".claude").mkdir(parents=True)
+    (base / ".codex").mkdir(parents=True)
+    (base / ".gemini" / "config").mkdir(parents=True)
+    (base / ".cursor").mkdir(parents=True)
+    (base / ".grok").mkdir(parents=True)
+
+    # Seed unrelated hooks that MUST survive install & uninstall
+    agy_path = base / ".gemini" / "config" / "hooks.json"
+    agy_path.write_text(
+        json.dumps(
+            {
+                "lint-checker": {
+                    "PostToolUse": [
+                        {
+                            "matcher": "run_command",
+                            "hooks": [{"type": "command", "command": "./lint.sh"}],
+                        }
+                    ]
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cur_path = base / ".cursor" / "hooks.json"
+    cur_path.write_text(
+        json.dumps(
+            {"version": 1, "hooks": {"stop": [{"command": "echo existing-cursor"}]}},
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    mirror = tmp_path / "mirror"
+    code, out, _ = _run_cli(
+        "hook", "install", "--target", "all", "--dir", str(base),
+        "--out", str(mirror), "--commit", "--json",
+    )
+    assert code == 0, out
+    data = json.loads(out)["data"]
+    assert data["writes"] == 5
+    targets = [f["target"] for f in data["files"]]
+    assert targets == ["claude", "codex", "antigravity", "cursor", "grok"]
+
+    # 1) Antigravity: top-level named key with flat Stop list + --protocol=antigravity
+    agy_doc = json.loads(agy_path.read_text(encoding="utf-8"))
+    assert "lint-checker" in agy_doc
+    agy_stop = agy_doc["aitopsy-mirror"]["Stop"]
+    assert isinstance(agy_stop, list) and len(agy_stop) == 1
+    agy_tokens = _split_cmd(agy_stop[0]["command"])
+    agy_parsed = cli.build_parser().parse_args(agy_tokens[1:])
+    assert agy_parsed.action == "mirror" and agy_parsed.detach is True
+    assert agy_parsed.protocol == "antigravity"
+    assert Path(agy_parsed.out) == mirror.resolve()
+
+    # 2) Cursor: version=1, lowercase flat hooks.stop + --protocol=cursor
+    cur_doc = json.loads(cur_path.read_text(encoding="utf-8"))
+    assert cur_doc["version"] == 1
+    assert len(cur_doc["hooks"]["stop"]) == 2
+    assert cur_doc["hooks"]["stop"][0]["command"] == "echo existing-cursor"
+    cur_tokens = _split_cmd(cur_doc["hooks"]["stop"][1]["command"])
+    cur_parsed = cli.build_parser().parse_args(cur_tokens[1:])
+    assert cur_parsed.protocol == "cursor" and cur_parsed.detach is True
+
+    # 3) Grok Build: standalone ~/.grok/hooks/aitopsy-mirror.json
+    grok_path = base / ".grok" / "hooks" / "aitopsy-mirror.json"
+    assert grok_path.is_file()
+    grok_doc = json.loads(grok_path.read_text(encoding="utf-8"))
+    assert len(grok_doc["hooks"]["Stop"]) == 1
+
+    # 4) Idempotent re-install across all 5 targets -> 0 writes
+    code_id, out_id, _ = _run_cli(
+        "hook", "install", "--target", "all", "--dir", str(base),
+        "--out", str(mirror), "--commit", "--json",
+    )
+    assert code_id == 0 and json.loads(out_id)["data"]["writes"] == 0
+
+    # 5) Uninstall cleans all 5 targets, preserving unrelated hooks & deleting empty grok file
+    code_un, out_un, _ = _run_cli(
+        "hook", "uninstall", "--target", "all", "--dir", str(base), "--commit", "--json",
+    )
+    assert code_un == 0 and json.loads(out_un)["data"]["writes"] == 5
+    agy_after = json.loads(agy_path.read_text(encoding="utf-8"))
+    assert "lint-checker" in agy_after and "aitopsy-mirror" not in agy_after
+    cur_after = json.loads(cur_path.read_text(encoding="utf-8"))
+    assert cur_after["hooks"]["stop"] == [{"command": "echo existing-cursor"}]
+    assert not grok_path.exists()
+
+
+def test_hook_mirror_protocol_stdout_and_windows_quoting(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Antigravity/Cursor --protocol emits strict Stop JSON; Windows uses double-quoting."""
+    from aitopsy.commands.hook_install import _is_aitopsy_mirror_cmd, build_mirror_hook_command
+
+    state = tmp_path / "state"
+    mirror = tmp_path / "mirror"
+
+    # Antigravity protocol emits exact strict protojson {"decision": ""}
+    code_a, out_a, _ = _run_cli(
+        "--state-dir", str(state),
+        "hook", "mirror", "--out", str(mirror), "--protocol", "antigravity",
+    )
+    assert code_a == 0
+    assert out_a == '{"decision": ""}\n'
+    assert json.loads(out_a) == {"decision": ""}
+
+    # Cursor protocol emits exact empty JSON object {}
+    code_c, out_c, _ = _run_cli(
+        "--state-dir", str(state),
+        "hook", "mirror", "--out", str(mirror), "--protocol", "cursor",
+    )
+    assert code_c == 0
+    assert out_c == "{}\n"
+    assert json.loads(out_c) == {}
+
+    # Windows cmd /c quoting uses double quotes (never POSIX single quotes)
+    win_cmd = build_mirror_hook_command(
+        out_dir=tmp_path / "my mirror",
+        protocol="antigravity",
+        shell_style="windows",
+    )
+    assert "'" not in win_cmd
+    assert '"' in win_cmd
+    assert _is_aitopsy_mirror_cmd(win_cmd)

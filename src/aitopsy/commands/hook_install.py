@@ -1,8 +1,18 @@
 """Preview-first, reversible ``aitopsy hook install`` / ``uninstall`` for coding harnesses.
 
-Wires ``aitopsy hook mirror --detach ...`` into Claude Code (``~/.claude/settings.json``)
-and/or Codex (``~/.codex/hooks.json``) under ``hooks.Stop`` without overwriting any
-existing user settings or hooks. Preview-only unless ``--commit`` is explicitly passed.
+Wires ``aitopsy hook mirror --detach ...`` into:
+
+* **Claude Code:** ``~/.claude/settings.json`` (``hooks.Stop`` grouped array)
+* **Codex:** ``~/.codex/hooks.json`` (``hooks.Stop`` grouped array)
+* **Antigravity:** ``~/.gemini/config/hooks.json`` (top-level ``"aitopsy-mirror"`` with flat
+  ``Stop`` list; passes ``--protocol=antigravity`` so stdout emits strict ``{"decision": ""}``)
+* **Cursor:** ``~/.cursor/hooks.json`` (``{"version": 1, "hooks": {"stop": [...]}}``;
+  passes ``--protocol=cursor`` so stdout emits strict ``{}``)
+* **Grok Build:** ``~/.grok/hooks/aitopsy-mirror.json`` (standalone grouped ``hooks.Stop`` file)
+
+Preview-only unless ``--commit`` is explicitly passed. Preserves all unrelated user settings
+and hooks, resolves relative paths to absolute paths, and uses platform-appropriate shell
+quoting (``shlex.join`` on POSIX, ``subprocess.list2cmdline`` on Windows ``cmd /c``).
 """
 
 from __future__ import annotations
@@ -14,6 +24,7 @@ import difflib
 import json
 import os
 import shlex
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -23,14 +34,23 @@ from aitopsy.errors import UsageError
 if TYPE_CHECKING:  # pragma: no cover
     from aitopsy.cli import CommandContext
 
-HOOK_TARGETS: tuple[str, ...] = ("claude", "codex", "all")
+SINGLE_HOOK_TARGETS: tuple[str, ...] = ("claude", "codex", "antigravity", "cursor", "grok")
+HOOK_TARGETS: tuple[str, ...] = (*SINGLE_HOOK_TARGETS, "all")
 _STOP_EVENT = "Stop"
+_AGY_HOOK_NAME = "aitopsy-mirror"
 
 
 def _reject_control_chars(value: str, label: str) -> str:
     if any(ch in value for ch in ("\x00", "\n", "\r")):
         raise UsageError(f"{label} must not contain control characters or newlines")
     return value
+
+
+def _join_shell_command(argv: list[str], *, shell_style: str | None = None) -> str:
+    style = shell_style or ("windows" if os.name == "nt" else "posix")
+    if style == "windows":
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
 
 
 def build_mirror_hook_command(
@@ -41,9 +61,15 @@ def build_mirror_hook_command(
     machine: str | None = None,
     config_path: str | None = None,
     state_dir: str | None = None,
+    protocol: str = "default",
+    shell_style: str | None = None,
 ) -> str:
     """Build a shell-escaped one-shot ``aitopsy hook mirror --detach`` command string."""
     argv = ["aitopsy", "hook", "mirror", "--detach"]
+    if protocol in ("antigravity", "cursor"):
+        argv.append(f"--protocol={protocol}")
+    elif protocol != "default":
+        raise UsageError(f"unsupported hook protocol: {protocol!r}")
     if out_dir is not None:
         raw_out = _reject_control_chars(str(out_dir.expanduser().resolve()), "--out")
         argv.append(f"--out={raw_out}")
@@ -64,34 +90,64 @@ def build_mirror_hook_command(
         argv.append("--push")
         if lane != "open":
             argv.append(f"--lane={_reject_control_chars(lane, '--lane')}")
-    return shlex.join(argv)
+    return _join_shell_command(argv, shell_style=shell_style)
 
 
 def _is_aitopsy_mirror_cmd(command: Any) -> bool:
     if not isinstance(command, str) or not command.strip():
         return False
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return False
-    if len(tokens) < 3:
-        return False
-    prog = Path(tokens[0]).name.lower()
-    if prog not in ("aitopsy", "aitopsy.exe"):
-        return False
-    return tokens[1] == "hook" and tokens[2] == "mirror"
+    for posix_mode in (True, False):
+        try:
+            tokens = shlex.split(command, posix=posix_mode)
+        except ValueError:
+            continue
+        if len(tokens) < 3:
+            continue
+        first = tokens[0].strip('"').strip("'")
+        prog = Path(first).name.lower()
+        if prog in ("aitopsy", "aitopsy.exe") and tokens[1] == "hook" and tokens[2] == "mirror":
+            return True
+    return False
+
+
+def _target_protocol(target_name: str) -> str:
+    if target_name == "antigravity":
+        return "antigravity"
+    if target_name == "cursor":
+        return "cursor"
+    return "default"
+
+
+def _target_file_map(root: Path) -> dict[str, Path]:
+    return {
+        "claude": root / ".claude" / "settings.json",
+        "codex": root / ".codex" / "hooks.json",
+        "antigravity": root / ".gemini" / "config" / "hooks.json",
+        "cursor": root / ".cursor" / "hooks.json",
+        "grok": root / ".grok" / "hooks" / "aitopsy-mirror.json",
+    }
+
+
+def _harness_dir_exists(root: Path, target_name: str) -> bool:
+    probes = {
+        "claude": (root / ".claude",),
+        "codex": (root / ".codex",),
+        "antigravity": (root / ".gemini" / "config", root / ".gemini"),
+        "cursor": (root / ".cursor",),
+        "grok": (root / ".grok",),
+    }
+    return any(p.is_dir() and not p.is_symlink() for p in probes[target_name])
 
 
 def _resolve_target_files(target: str, base_dir: Path | None) -> list[tuple[str, Path]]:
     if target not in HOOK_TARGETS:
         raise UsageError(f"--target must be one of: {', '.join(HOOK_TARGETS)}")
     root = base_dir.expanduser() if base_dir is not None else Path.home()
-    mapping = {
-        "claude": root / ".claude" / "settings.json",
-        "codex": root / ".codex" / "hooks.json",
-    }
+    mapping = _target_file_map(root)
     if target == "all":
-        return [("claude", mapping["claude"]), ("codex", mapping["codex"])]
+        present = [name for name in SINGLE_HOOK_TARGETS if _harness_dir_exists(root, name)]
+        chosen = present if present else ["claude", "codex"]
+        return [(name, mapping[name]) for name in chosen]
     return [(target, mapping[target])]
 
 
@@ -131,7 +187,11 @@ def _atomic_write_json_file(path: Path, text: str) -> None:
                 tmp.unlink()
 
 
-def _apply_install_dict(data: dict[str, Any], command: str) -> tuple[dict[str, Any], str]:
+# -- Per-harness schema mergers -------------------------------------------------------------
+
+
+def _install_grouped_stop(data: dict[str, Any], command: str) -> tuple[dict[str, Any], str]:
+    """Claude Code, Codex, and Grok Build grouped ``hooks.Stop`` schema."""
     updated = copy.deepcopy(data)
     hooks = updated.get("hooks")
     if hooks is None:
@@ -147,7 +207,6 @@ def _apply_install_dict(data: dict[str, Any], command: str) -> tuple[dict[str, A
     elif not isinstance(stop_list, list):
         raise UsageError("existing config has non-list 'hooks.Stop' field; edit manually")
 
-    # Update existing aitopsy hook mirror entry in place if present (idempotent)
     for group in stop_list:
         if not isinstance(group, dict):
             continue
@@ -169,7 +228,7 @@ def _apply_install_dict(data: dict[str, Any], command: str) -> tuple[dict[str, A
     return updated, "added"
 
 
-def _apply_uninstall_dict(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _uninstall_grouped_stop(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
     updated = copy.deepcopy(data)
     hooks = updated.get("hooks")
     if not isinstance(hooks, dict):
@@ -206,6 +265,142 @@ def _apply_uninstall_dict(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return updated, "removed"
 
 
+def _install_antigravity(data: dict[str, Any], command: str) -> tuple[dict[str, Any], str]:
+    """Antigravity ``~/.gemini/config/hooks.json`` named top-level entry with flat ``Stop``."""
+    updated = copy.deepcopy(data)
+    desired_handler = {"type": "command", "command": command}
+    existing = updated.get(_AGY_HOOK_NAME)
+    if existing is None:
+        # Also check if an aitopsy mirror command was already placed under another top-level name
+        for val in updated.values():
+            if not isinstance(val, dict) or not isinstance(val.get(_STOP_EVENT), list):
+                continue
+            for item in val[_STOP_EVENT]:
+                if isinstance(item, dict) and _is_aitopsy_mirror_cmd(item.get("command")):
+                    if item.get("command") == command and item.get("type", "command") == "command":
+                        return updated, "unchanged"
+                    item["type"] = "command"
+                    item["command"] = command
+                    return updated, "updated"
+        updated[_AGY_HOOK_NAME] = {_STOP_EVENT: [desired_handler]}
+        return updated, "added"
+    if not isinstance(existing, dict):
+        raise UsageError(
+            f"existing Antigravity hooks.json has non-object {_AGY_HOOK_NAME!r}; edit manually"
+        )
+    stop_list = existing.get(_STOP_EVENT)
+    if stop_list is None:
+        existing[_STOP_EVENT] = [desired_handler]
+        return updated, "added"
+    if not isinstance(stop_list, list):
+        raise UsageError(
+            f"existing Antigravity hooks.json has non-list {_AGY_HOOK_NAME}.Stop; edit manually"
+        )
+    for item in stop_list:
+        if isinstance(item, dict) and _is_aitopsy_mirror_cmd(item.get("command")):
+            if item.get("command") == command and item.get("type", "command") == "command":
+                return updated, "unchanged"
+            item["type"] = "command"
+            item["command"] = command
+            return updated, "updated"
+    stop_list.append(desired_handler)
+    return updated, "added"
+
+
+def _uninstall_antigravity(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    updated = copy.deepcopy(data)
+    removed = False
+    for name in list(updated.keys()):
+        spec = updated.get(name)
+        if not isinstance(spec, dict):
+            continue
+        stop_list = spec.get(_STOP_EVENT)
+        if not isinstance(stop_list, list):
+            continue
+        kept = [
+            item
+            for item in stop_list
+            if not (isinstance(item, dict) and _is_aitopsy_mirror_cmd(item.get("command")))
+        ]
+        if len(kept) != len(stop_list):
+            removed = True
+            if kept:
+                spec[_STOP_EVENT] = kept
+            else:
+                spec.pop(_STOP_EVENT, None)
+            if not spec or (name == _AGY_HOOK_NAME and set(spec) <= {"enabled"}):
+                updated.pop(name, None)
+    return updated, ("removed" if removed else "unchanged")
+
+
+def _install_cursor(data: dict[str, Any], command: str) -> tuple[dict[str, Any], str]:
+    """Cursor ``~/.cursor/hooks.json`` (``version: 1``, flat ``hooks.stop`` list)."""
+    updated = copy.deepcopy(data)
+    if "version" not in updated:
+        updated["version"] = 1
+    hooks = updated.get("hooks")
+    if hooks is None:
+        hooks = {}
+        updated["hooks"] = hooks
+    elif not isinstance(hooks, dict):
+        raise UsageError("existing Cursor hooks.json has non-object 'hooks'; edit manually")
+    stop_list = hooks.get("stop")
+    if stop_list is None:
+        stop_list = []
+        hooks["stop"] = stop_list
+    elif not isinstance(stop_list, list):
+        raise UsageError("existing Cursor hooks.json has non-list 'hooks.stop'; edit manually")
+    for item in stop_list:
+        if isinstance(item, dict) and _is_aitopsy_mirror_cmd(item.get("command")):
+            if item.get("command") == command:
+                return updated, "unchanged"
+            item["command"] = command
+            return updated, "updated"
+    stop_list.append({"command": command})
+    return updated, "added"
+
+
+def _uninstall_cursor(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    updated = copy.deepcopy(data)
+    hooks = updated.get("hooks")
+    if not isinstance(hooks, dict):
+        return updated, "unchanged"
+    stop_list = hooks.get("stop")
+    if not isinstance(stop_list, list):
+        return updated, "unchanged"
+    kept = [
+        item
+        for item in stop_list
+        if not (isinstance(item, dict) and _is_aitopsy_mirror_cmd(item.get("command")))
+    ]
+    if len(kept) == len(stop_list):
+        return updated, "unchanged"
+    if kept:
+        hooks["stop"] = kept
+    else:
+        hooks.pop("stop", None)
+    return updated, "removed"
+
+
+def _apply_for_target(
+    target_name: str, data: dict[str, Any], *, action: str, command: str | None
+) -> tuple[dict[str, Any], str]:
+    if target_name == "antigravity":
+        if action == "install":
+            assert command is not None
+            return _install_antigravity(data, command)
+        return _uninstall_antigravity(data)
+    if target_name == "cursor":
+        if action == "install":
+            assert command is not None
+            return _install_cursor(data, command)
+        return _uninstall_cursor(data)
+    if action == "install":
+        assert command is not None
+        return _install_grouped_stop(data, command)
+    return _uninstall_grouped_stop(data)
+
+
 def plan_hook_file(
     target_name: str,
     target_path: Path,
@@ -233,9 +428,10 @@ def plan_hook_file(
         before_text = ""
         parsed = {}
 
+    delete_file = False
     if action == "install":
         assert command is not None
-        after_dict, op = _apply_install_dict(parsed, command)
+        after_dict, op = _apply_for_target(target_name, parsed, action="install", command=command)
         if op == "unchanged" and existed:
             after_text = before_text
         else:
@@ -245,9 +441,15 @@ def plan_hook_file(
             op = "unchanged"
             after_text = ""
         else:
-            after_dict, op = _apply_uninstall_dict(parsed)
+            after_dict, op = _apply_for_target(
+                target_name, parsed, action="uninstall", command=None
+            )
             if op == "unchanged":
                 after_text = before_text
+            elif target_name == "grok" and not after_dict:
+                # Dedicated aitopsy-mirror.json file in ~/.grok/hooks/ can be deleted cleanly
+                delete_file = True
+                after_text = ""
             else:
                 after_text = json.dumps(after_dict, indent=2, ensure_ascii=False) + "\n"
     else:
@@ -261,7 +463,7 @@ def plan_hook_file(
             tofile=f"b/{target_path.name}",
         )
     )
-    return {
+    entry: dict[str, Any] = {
         "target": target_name,
         "path": str(target_path),
         "existed": existed,
@@ -269,7 +471,11 @@ def plan_hook_file(
         "changed": op != "unchanged",
         "diff": diff,
         "_after_text": after_text,
+        "_delete_file": delete_file,
     }
+    if command is not None:
+        entry["command"] = command
+    return entry
 
 
 def _run_hook_mutation(
@@ -282,7 +488,6 @@ def _run_hook_mutation(
     if base_dir.is_symlink():
         raise UsageError(f"refusing to write through symlinked base directory: {base_dir}")
 
-    command: str | None = None
     resolved_out: Path | None = None
     explicit_machine: str | None = None
     push_flag = bool(getattr(args, "push", False))
@@ -299,32 +504,42 @@ def _run_hook_mutation(
             from aitopsy.transcripts import resolve_machine_label
 
             explicit_machine = resolve_machine_label(explicit_machine)
-        command = build_mirror_hook_command(
-            out_dir=resolved_out,
-            push=push_flag,
-            lane=lane_val,
-            machine=explicit_machine,
-            config_path=str(raw_cfg_arg) if raw_cfg_arg else None,
-            state_dir=str(raw_state_arg) if raw_state_arg else None,
-        )
 
-    plans = [
-        plan_hook_file(
-            name,
-            path,
-            action=action,
-            command=command,
-            stop_symlink_at=base_dir,
+    plans: list[dict[str, Any]] = []
+    for name, path in _resolve_target_files(target, base_dir):
+        cmd_for_target: str | None = None
+        if action == "install":
+            cmd_for_target = build_mirror_hook_command(
+                out_dir=resolved_out,
+                push=push_flag,
+                lane=lane_val,
+                machine=explicit_machine,
+                config_path=str(raw_cfg_arg) if raw_cfg_arg else None,
+                state_dir=str(raw_state_arg) if raw_state_arg else None,
+                protocol=_target_protocol(name),
+            )
+        plans.append(
+            plan_hook_file(
+                name,
+                path,
+                action=action,
+                command=cmd_for_target,
+                stop_symlink_at=base_dir,
+            )
         )
-        for name, path in _resolve_target_files(target, base_dir)
-    ]
 
     writes = 0
     if commit:
         for plan in plans:
-            if plan["changed"]:
-                _atomic_write_json_file(Path(plan["path"]), str(plan["_after_text"]))
-                writes += 1
+            if not plan["changed"]:
+                continue
+            p = Path(plan["path"])
+            if plan.get("_delete_file"):
+                with contextlib.suppress(OSError):
+                    p.unlink()
+            else:
+                _atomic_write_json_file(p, str(plan["_after_text"]))
+            writes += 1
 
     def _hint_cmd(hint_action: str) -> str:
         parts = ["aitopsy"]
@@ -345,9 +560,12 @@ def _run_hook_mutation(
                 if lane_val != "open":
                     parts.append(f"--lane={lane_val}")
         parts.append("--commit")
-        return shlex.join(parts)
+        return _join_shell_command(parts)
 
-    public_files = [{k: v for k, v in p.items() if k != "_after_text"} for p in plans]
+    public_files = [
+        {k: v for k, v in p.items() if not k.startswith("_")}
+        for p in plans
+    ]
     result: dict[str, Any] = {
         "hook": action,
         "mode": "commit" if commit else "preview",
@@ -355,8 +573,8 @@ def _run_hook_mutation(
         "writes": writes,
         "files": public_files,
     }
-    if command is not None:
-        result["command"] = command
+    if action == "install" and public_files:
+        result["command"] = public_files[0].get("command")
     if not commit:
         result["commit_hint"] = _hint_cmd(action)
     elif action == "install":
@@ -376,6 +594,7 @@ def run_hook_uninstall(args: argparse.Namespace, ctx: CommandContext) -> dict[st
 
 __all__ = [
     "HOOK_TARGETS",
+    "SINGLE_HOOK_TARGETS",
     "build_mirror_hook_command",
     "plan_hook_file",
     "run_hook_install",

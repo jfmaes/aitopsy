@@ -12,7 +12,7 @@ from aitopsy.config import AitopsyConfig, load_config
 from aitopsy.errors import AitopsyError, ExitCode, exit_code_for
 from aitopsy.paths import AppPaths, resolve_paths
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 __all__ = [
     "AitopsyConfig",

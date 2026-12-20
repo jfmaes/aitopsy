@@ -784,8 +784,8 @@ An integration can invoke one incremental check at the end of a session.
 
 ```text
 aitopsy hook session-end [--store ID] [--harness ID] [--backend MODE] [--json]
-aitopsy hook mirror [--out DIR] [--machine NAME] [--harness ID] [--push] [--lane {open,private}] [--detach] [--json]
-aitopsy hook {install,uninstall} [--target {claude,codex,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--dir DIR] [--commit] [--json]
+aitopsy hook mirror [--out DIR] [--machine NAME] [--harness ID] [--push] [--lane {open,private}] [--detach] [--protocol {default,antigravity,cursor}] [--json]
+aitopsy hook {install,uninstall} [--target {claude,codex,antigravity,cursor,grok,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--dir DIR] [--commit] [--json]
 ```
 
 `hook mirror` is a zero-daemon one-shot session-end hook that refreshes the transcript mirror
@@ -793,11 +793,16 @@ strictly via the warm incremental cache (`require_warm=True`, exiting `0` with `
 or `skipped: "busy"` instead of ever blocking or triggering a cold rebuild). With `--push`, it
 pushes the lane only when the generation digest changed (if a push fails, `push_error` is
 reported cleanly and will retry on the next generation change or manual `aitopsy push`); with
-`--detach`, it launches one short-lived detached child and returns immediately. `hook install`
-and `hook uninstall` wire or remove `aitopsy hook mirror --detach` in Claude Code
-(`~/.claude/settings.json`) and/or Codex (`~/.codex/hooks.json`) under `hooks.Stop` —
-preview-only by default, writing only with `--commit` and preserving all unrelated user hooks.
-Neither hook reads stdin.
+`--detach`, it launches one short-lived detached child and returns immediately. Pass
+`--protocol antigravity` to emit strict `{"decision": ""}` or `--protocol cursor` to emit `{}`
+on stdout for harness-native Stop hook contracts. `hook install` and `hook uninstall` wire or
+remove `aitopsy hook mirror --detach` for Claude Code (`~/.claude/settings.json`), Codex
+(`~/.codex/hooks.json`), Antigravity (`~/.gemini/config/hooks.json`), Cursor
+(`~/.cursor/hooks.json`), and Grok Build (`~/.grok/hooks/aitopsy-mirror.json`) — `--target all`
+automatically detects which harness directories exist on disk — preview-only by default,
+writing only with `--commit` and preserving all unrelated user hooks. Relative paths (including
+relative `[transcripts].out`, resolved against the current working directory) are converted to
+absolute paths before writing. Neither hook reads stdin.
 
 In pull mode, `AWAITING_WORKERS` means the input is staged. Process the packs
 and run the same check again to finalize it. A conversation that arrived after
