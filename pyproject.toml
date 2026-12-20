@@ -1,6 +1,6 @@
 [project]
 name = "aitopsy"
-version = "0.3.3"
+version = "0.4.0"
 description = "Local flight recorder and cross-harness transcript mirror for AI coding agents. Zero runtime dependencies."
 readme = "README.md"
 authors = [{ name = "Jean-Francois Maes" }]

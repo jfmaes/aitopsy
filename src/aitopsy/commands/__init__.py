@@ -137,6 +137,20 @@ def run_audit_mirror(args: Any, ctx: Any) -> dict[str, Any]:
     return impl(args, ctx)
 
 
+def run_recall(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy recall`` (fast direct-FTS5 episodic recall)."""
+    from aitopsy.commands.recall_cmd import run_recall as impl
+
+    return impl(args, ctx)
+
+
+def run_changes(args: Any, ctx: Any) -> dict[str, Any]:
+    """``aitopsy changes`` (incremental RAG consumer change feed)."""
+    from aitopsy.commands.changes_cmd import run_changes as impl
+
+    return impl(args, ctx)
+
+
 def run_transcripts(args: Any, ctx: Any) -> dict[str, Any]:
     """``aitopsy transcripts`` (lazy: the source readers load only when it runs)."""
     from pathlib import Path
@@ -294,6 +308,8 @@ HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
     "skill": run_skill,
     "find": run_find,
     "audit-mirror": run_audit_mirror,
+    "recall": run_recall,
+    "changes": run_changes,
     **WAVE9_HANDLERS,
     **CURATION_HANDLERS,
 }

@@ -255,6 +255,7 @@ def test_http_cloudflare_access_jwt_verification(tmp_path: Path) -> None:
             "read_transcript",
             "query_events",
             "summarize_telemetry",
+            "recall_transcripts",
         ]
     finally:
         srv.shutdown()

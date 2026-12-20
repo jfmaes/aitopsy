@@ -785,24 +785,39 @@ An integration can invoke one incremental check at the end of a session.
 ```text
 aitopsy hook session-end [--store ID] [--harness ID] [--backend MODE] [--json]
 aitopsy hook mirror [--out DIR] [--machine NAME] [--harness ID] [--push] [--lane {open,private}] [--detach] [--protocol {default,antigravity,cursor}] [--json]
-aitopsy hook {install,uninstall} [--target {claude,codex,antigravity,cursor,grok,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--dir DIR] [--commit] [--json]
+aitopsy hook recall [--harness {claude,codex,antigravity,cursor,raw}] [--out DIR] [--endpoint URL] [--token-env VAR] [--project KEY] [--project-only] [--limit N] [--max-chars N] [--timeout S] [--query TEXT] [--cwd DIR] [--explain] [--json]
+aitopsy hook status [--dir DIR] [--json]
+aitopsy hook {install,uninstall} [--target {claude,codex,antigravity,cursor,grok,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--recall] [--endpoint URL] [--token-env VAR] [--project-only] [--dir DIR] [--commit] [--json]
 ```
 
 `hook mirror` is a zero-daemon one-shot session-end hook that refreshes the transcript mirror
 strictly via the warm incremental cache (`require_warm=True`, exiting `0` with `skipped: "cold"`
 or `skipped: "busy"` instead of ever blocking or triggering a cold rebuild). With `--push`, it
-pushes the lane only when the generation digest changed (if a push fails, `push_error` is
-reported cleanly and will retry on the next generation change or manual `aitopsy push`); with
-`--detach`, it launches one short-lived detached child and returns immediately. Pass
+pushes the lane via HTTP delta sync (`POST /v1/machines/<m>/delta/plan` + `commit`, falling
+back to full bundle upload on `404`/`409`) whenever the generation digest changed or a previous
+offline push is still pending (`hook-sync-state.json` under the cache directory tracks
+`last_acked_generation` and `pending_generation` and retries automatically on the next hook);
+with `--detach`, it launches one short-lived detached child and returns immediately. Pass
 `--protocol antigravity` to emit strict `{"decision": ""}` or `--protocol cursor` to emit `{}`
-on stdout for harness-native Stop hook contracts. `hook install` and `hook uninstall` wire or
-remove `aitopsy hook mirror --detach` for Claude Code (`~/.claude/settings.json`), Codex
-(`~/.codex/hooks.json`), Antigravity (`~/.gemini/config/hooks.json`), Cursor
-(`~/.cursor/hooks.json`), and Grok Build (`~/.grok/hooks/aitopsy-mirror.json`) — `--target all`
-automatically detects which harness directories exist on disk — preview-only by default,
-writing only with `--commit` and preserving all unrelated user hooks. Relative paths (including
-relative `[transcripts].out`, resolved against the current working directory) are converted to
-absolute paths before writing. Neither hook reads stdin.
+on stdout for harness-native Stop hook contracts.
+
+`hook recall` is an early-dispatched, fail-open prompt-time hook (`UserPromptSubmit` for Claude
+Code and Codex, `PreInvocation` gated on `invocationNum == 0` for Antigravity, `sessionStart`
+for Cursor) that queries local `open/` `telemetry.sqlite` FTS5 indexes (or `POST /v1/recall`
+when `--endpoint` is set), abstains on trivial prompts, refuses recall inside `.aitopsy-private`
+or restricted workspaces, excludes the active session via frontmatter `session_hashes`,
+deduplicates previously injected conversations per session in `recall-dedup.json`, and wraps
+recalled pointers in `<aitopsy-recalled-context trust="historical-reference">`. `hook install`
+and `hook uninstall` wire or remove `hook mirror --detach` (and, with `--recall`, `hook recall`)
+for Claude Code (`~/.claude/settings.json`), Codex (`~/.codex/hooks.json`), Antigravity
+(`~/.gemini/config/hooks.json`), Cursor (`~/.cursor/hooks.json`), and Grok Build
+(`~/.grok/hooks/aitopsy-mirror.json`) — `--target all` automatically detects which harness
+directories exist on disk — preview-only by default, writing only with `--commit` and
+preserving all unrelated user hooks. `hook status` inspects installed mirror and recall hooks
+across all supported harnesses. Relative paths (including relative `[transcripts].out`,
+resolved against the current working directory) are converted to absolute paths before writing.
+Neither `session-end` nor `mirror` reads stdin; `hook recall` reads only the harness event JSON
+from stdin.
 
 In pull mode, `AWAITING_WORKERS` means the input is staged. Process the packs
 and run the same check again to finalize it. A conversation that arrived after
@@ -902,6 +917,36 @@ aitopsy pull --out DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azu
 
 See [remote-sync.md](remote-sync.md) for authentication, exact-origin egress enforcement,
 `--withdraw` erasure guards, `--allow-isolated-open`, and S3/Azure Blob options.
+
+### `recall`
+
+```text
+aitopsy recall QUERY [--out DIR] [--remote] [--endpoint URL] [--token-env VAR]
+               [--lane {open,private}] [--project KEY] [--project-only]
+               [--limit N] [--max-chars N] [--exclude-conv ID ...]
+               [--exclude-session ID ...] [--force] [--explain] [--json]
+```
+
+Fast direct-FTS5 episodic conversation recall over local `telemetry.sqlite` mirrors or a remote
+`aitopsy server` (`POST /v1/recall`). Scores candidates using BM25, query-term coverage,
+same-project boost, and recency decay, abstaining cleanly on vague or short prompts unless
+`--force` is supplied. Output pointers are wrapped in
+`<aitopsy-recalled-context trust="historical-reference">` so coding agents treat them as
+historical references rather than live instructions.
+
+### `changes`
+
+```text
+aitopsy changes [--out DIR] [--remote] [--endpoint URL] [--token-env VAR]
+                [--lane {open,private}] [--since CURSOR] [--cursor-file FILE]
+                [--commit] [--limit N] [--include-text] [--json]
+```
+
+Incremental, deduplicated, withdrawal-aware change feed for external RAG pipelines (such as
+Ragnarok-2.0 or custom indexers). In local mode, diffs the mirror against a cursor snapshot
+file and advances it only when `--commit` is passed; in remote mode, polls `GET /v1/changes`
+using a monotonic integer cursor. Withdrawn or superseded conversations never replay stale
+text (`superseded: true` when a newer revision or withdrawal exists).
 
 ### `liveness`, `interventions`, `replay`, `adapter`
 

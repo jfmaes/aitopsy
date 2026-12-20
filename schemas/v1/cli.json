@@ -28,7 +28,7 @@
         "verify": { "const": "verify [--level {quick,all}] [--run RUN_ID]  (all = I1-I18)" },
         "sync": { "const": "sync [--run RUN_ID] [--retry]" },
         "schedule": { "const": "schedule {install,uninstall,status} [--cadence {nightly,weekly}] [--flavor {systemd,launchd,windows,cron}]  (writes local files only; host activation is separate)" },
-        "hook": { "const": "hook session-end [--store ID] [--harness ID] [--backend MODE] | hook mirror [--out DIR] [--machine NAME] [--harness ID] [--push] [--lane {open,private}] [--detach] [--protocol {default,antigravity,cursor}] | hook {install,uninstall} [--target {claude,codex,antigravity,cursor,grok,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--dir DIR] [--commit]" },
+        "hook": { "const": "hook session-end [--store ID] [--harness ID] [--backend MODE] | hook mirror [--out DIR] [--machine NAME] [--harness ID] [--push] [--lane {open,private}] [--detach] [--protocol {default,antigravity,cursor}] | hook recall [--harness {claude,codex,antigravity,cursor,raw}] [--out DIR] [--endpoint URL] [--token-env ENV] [--project NAME] [--project-only] | hook status [--dir DIR] | hook {install,uninstall} [--target {claude,codex,antigravity,cursor,grok,all}] [--out DIR] [--machine NAME] [--push] [--lane {open,private}] [--recall] [--endpoint URL] [--token-env ENV] [--project-only] [--dir DIR] [--commit]" },
         "liveness": { "const": "liveness [--workspace DIR] [--run ID] [--retract-stale]" },
         "interventions": { "const": "interventions {list,evaluate} [--intervention ID]" },
         "mcp": { "const": "mcp serve [--project KEY] [--max-lane {cloud,local_only,private}] [--workspace DIR]" },
@@ -56,6 +56,8 @@
         "status": { "const": "status [--out DIR] [--scan] [--root DIR]..." },
         "find": { "const": "find [QUERY] [--out DIR] [--lane {open,hidden}] [--files | --summary | --days] [--project TEXT] [--harness NAME] [--machine NAME] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--role ROLE] [--tool NAME] [--skill NAME] [--mcp-server NAME] [--model TEXT] [--errors] [--include-delegated] [--limit N] [--offset N]" },
         "audit-mirror": { "const": "audit-mirror [--out DIR] [--lane {open,hidden}] [--project TEXT] [--harness NAME] [--machine NAME] [--model TEXT] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--include-delegated] [--limit N] [--html FILE]" },
+        "recall": { "const": "recall QUERY [--out DIR] [--lane {open,private}] [--endpoint URL] [--remote] [--token-env ENV] [--project NAME] [--project-only] [--limit N] [--max-chars N] [--exclude-conv ID]... [--exclude-session ID]... [--force] [--explain]" },
+        "changes": { "const": "changes [--out DIR] [--lane {open,private}] [--endpoint URL] [--remote] [--token-env ENV] [--since N] [--cursor-file FILE] [--limit N] [--include-text] [--commit]" },
         "skill": { "const": "skill {show,install} [--target {agents,claude,codex,cursor}] [--dir DIR] [--force]" }
       }
     },
@@ -66,7 +68,7 @@
         "show", "search", "audit-claims", "review-loss", "lessons", "review-repeats", "review-signals", "report", "bench", "proposals", "apply", "revert", "verify", "sync", "schedule",
         "hook", "liveness", "interventions", "mcp", "replay", "adapter",
         "suppress", "re-envelope", "pin-runs", "federate-specs", "carry-withdrawals", "transcripts", "transcripts-mcp",
-        "server", "push", "pull", "init", "status", "find", "audit-mirror", "skill"
+        "server", "push", "pull", "init", "status", "find", "audit-mirror", "recall", "changes", "skill"
       ]
     },
     "success": {

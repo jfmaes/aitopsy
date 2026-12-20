@@ -59,6 +59,8 @@ them over grepping raw `~/.claude` or `~/.codex` files:
   and models.
 - `summarize_telemetry(date_from?, date_to?, project?, harness?, machine?)` — get token,
   tool-error, skill, and daily activity rollups.
+- `recall_transcripts(query, project?, project_only?, limit?, exclude_conv_ids?, exclude_session_ids?, explain?)` —
+  fast ranked BM25 episodic recall with aggressive abstention and bounded snippets.
 
 ### 3. Verify Claims & Recall Real Lessons (Forensic Board)
 Before repeating a fix or claiming tests pass, check verified fail -> change -> pass history:
@@ -79,9 +81,16 @@ aitopsy report --tier0 --json
 # Refresh local mirror (incremental per-chat cache when warm)
 aitopsy transcripts --out ~/aitopsy-transcripts --json
 
-# Wire zero-daemon Stop hook into Claude, Codex, Antigravity, Cursor & Grok Build (--commit writes)
-aitopsy hook install --target all --out ~/aitopsy-transcripts --json
-aitopsy hook install --target all --out ~/aitopsy-transcripts --commit --json
+# Wire zero-daemon Stop + automagic recall hooks into Claude, Codex, Antigravity, Cursor & Grok Build
+aitopsy hook install --target all --out ~/aitopsy-transcripts --recall --json
+aitopsy hook install --target all --out ~/aitopsy-transcripts --recall --commit --json
+aitopsy hook status --json
+
+# Fast direct-FTS5 episodic recall (local mirror or remote aitopsy server)
+aitopsy recall "timeout in sync worker" --out ~/aitopsy-transcripts --explain --json
+
+# Incremental upsert/withdraw change feed for external RAG consumers
+aitopsy changes --out ~/aitopsy-transcripts --commit --json
 
 # Push to central aitopsy server, S3, or Azure Blob (use --withdraw only to erase a removed machine)
 aitopsy push --root ~/aitopsy-transcripts --lane open --json

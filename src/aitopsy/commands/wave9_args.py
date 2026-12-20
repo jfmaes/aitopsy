@@ -55,7 +55,7 @@ def _delegate(command: str, module: str, *names: str) -> Callable[..., Any]:
 
 
 def run_hook(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
-    """``aitopsy hook {session-end,mirror,install,uninstall}``: zero-daemon hooks."""
+    """``aitopsy hook {session-end,mirror,recall,status,install,uninstall}``: zero-daemon hooks."""
     if args.action == "session-end":
         from aitopsy.commands.hook_cmd import run_session_end
 
@@ -64,6 +64,10 @@ def run_hook(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
         from aitopsy.commands.hook_cmd import run_mirror_hook
 
         return run_mirror_hook(args, ctx)
+    if args.action == "status":
+        from aitopsy.commands.hook_install import run_hook_status
+
+        return run_hook_status(args, ctx)
     if args.action == "install":
         from aitopsy.commands.hook_install import run_hook_install
 
@@ -78,7 +82,10 @@ def run_hook(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
             "usage": (
                 "aitopsy hook session-end [--store ID] [--harness ID] | "
                 "aitopsy hook mirror [--out DIR] [--push] [--lane {open,private}] [--detach] | "
-                "aitopsy hook {install,uninstall} [--target {claude,codex,all}] [--commit]"
+                "aitopsy hook recall [--harness {claude,codex,antigravity,cursor}] | "
+                "aitopsy hook status [--dir DIR] | "
+                "aitopsy hook {install,uninstall} [--target {claude,codex,all}] "
+                "[--recall] [--commit]"
             )
         },
     )

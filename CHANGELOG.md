@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.0 (2026-12-20)
+
+Content-addressed HTTP delta sync, direct-FTS5 automagic episodic recall across harnesses,
+and an incremental RAG consumer change feed — still with zero core runtime dependencies.
+
+### Content-addressed HTTP delta sync & reliable offline retry
+- Added `POST /v1/machines/<machine>/delta/plan` and `POST /v1/machines/<machine>/delta/commit/<base>/<gen>`
+  on `aitopsy server`: negotiates per-file Markdown digests and per-conversation SQLite row digests
+  so pushing after a new chat transfers only changed `.md` files and logical rows, reconstructing
+  and verifying `telemetry.sqlite` + `events_fts` + `markdown_digest` atomically on the server.
+- `AitopsyHttpBackend` automatically uses delta sync whenever the server holds a committed base
+  generation, falling back cleanly to full upload on older `v0.3.x` servers or `409` conflicts.
+- `aitopsy hook mirror --push` now persists `last_acked_generation` / `pending_generation` in
+  `<cache_dir>/hook-sync-state.json` (`0600`) so failed offline pushes automatically retry on the
+  next turn even when no new local conversations were written. Surfaced in `aitopsy status` and
+  `aitopsy hook status`.
+
+### Fast direct-FTS5 episodic recall & automagic prompt hooks
+- New `aitopsy recall` CLI, `POST /v1/recall` server endpoint (with persistent validated
+  `RecallDbPool` handle caching), and `recall_transcripts` MCP tool: ranks past conversations
+  directly from `telemetry.sqlite` FTS5 (BM25 + project boost + recency + cross-machine dedup +
+  aggressive abstention on trivial prompts + prompt-injection framing).
+- Privacy-safe native session self-exclusion via non-reversible 16-hex `session_hashes` in
+  exported Markdown frontmatter (`--exclude-session`), preventing live sessions from echoing
+  themselves back.
+- Fast early-dispatch `aitopsy hook recall` (~71 ms median vs ~530 ms full CLI) with fail-open
+  harness safety and fail-closed `.aitopsy-private` workspace checks.
+- `aitopsy hook install --recall` wires prompt/startup recall alongside Stop hooks for Claude
+  Code (`UserPromptSubmit`), Codex (`UserPromptSubmit`), Antigravity (`PreInvocation`, gated on
+  `invocationNum == 0`), and Cursor (`sessionStart`), with `aitopsy hook status` reporting all 5
+  harnesses + sync acknowledgement state.
+
+### Incremental RAG consumer change feed
+- New `aitopsy changes` CLI and `GET /v1/changes?since=<cursor>` server endpoint emitting
+  deduplicated `upsert` and `withdraw` records (with optional `--include-text` that never replays
+  withdrawn content), so external RAG systems (like Ragnarok) own summaries and embeddings while
+  `aitopsy` stays a lean, zero-dependency flight recorder.
+
 ## 0.3.3 (2026-12-20)
 
 PyPI package listing polish and minor hook-installer hardening.

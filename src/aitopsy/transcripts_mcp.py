@@ -241,6 +241,49 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "recall_transcripts",
+        "description": (
+            "Fast ranked episodic recall of relevant past conversations from telemetry.sqlite "
+            "FTS5 (BM25 + project scope + recency + aggressive abstention). Returns bounded "
+            "pointers and snippets so you can inspect full turns with read_transcript."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Topic or prompt to recall for."},
+                "project": {"type": "string", "description": "Optional project scope filter."},
+                "project_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Restrict recall strictly to --project.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 2,
+                },
+                "exclude_conv_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Conversation IDs to exclude (e.g. current session).",
+                },
+                "exclude_session_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Native harness session IDs to exclude.",
+                },
+                "explain": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include per-hit ranking diagnostics.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -807,6 +850,34 @@ def _handle_one_rpc(
                     include_delegated=args.get("include_delegated", False),
                     top_k=args.get("top_k", 15),
                     deadline=deadline,
+                )
+            elif name == "recall_transcripts":
+                from aitopsy.recall import discover_lane_machine_dirs, recall_conversations
+
+                q = args.get("query")
+                if not isinstance(q, str) or not q.strip():
+                    raise ValueError("query must be a non-empty string")
+                mdirs = store._resolve_machine_dirs()
+                if mdirs is None:
+                    mdirs = discover_lane_machine_dirs(store.root)
+                data = recall_conversations(
+                    mdirs,
+                    q,
+                    allowed_lane=store.allowed_lane,
+                    project=args.get("project") if isinstance(args.get("project"), str) else None,
+                    project_only=bool(args.get("project_only", False)),
+                    limit=int(args.get("limit", 2)),
+                    exclude_conv_ids={
+                        str(c)
+                        for c in (args.get("exclude_conv_ids") or [])
+                        if isinstance(c, str)
+                    },
+                    exclude_session_ids={
+                        str(s)
+                        for s in (args.get("exclude_session_ids") or [])
+                        if isinstance(s, str)
+                    },
+                    explain=bool(args.get("explain", False)),
                 )
             else:
                 return _rpc_error(msg_id, -32601, f"Unknown tool: {name}")

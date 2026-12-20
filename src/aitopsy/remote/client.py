@@ -42,6 +42,7 @@ from aitopsy.remote.bundle import (
     validate_generation_id,
     validate_machine_name,
 )
+from aitopsy.remote.delta import build_delta_bundle, compute_machine_delta_index
 from aitopsy.remote.object_store import authorize_object_store, validate_bucket_name
 from aitopsy.telemetry import (
     TELEMETRY_MANIFEST_NAME,
@@ -264,6 +265,51 @@ class AitopsyHttpBackend:
         if not isinstance(raw, bytes):
             raise BackendRejectedError("malformed bundle download from server")
         return raw
+
+    def plan_delta(
+        self,
+        machine: str,
+        generation: str,
+        files: dict[str, str],
+        conv_digests: dict[str, str],
+    ) -> dict[str, Any] | None:
+        """Negotiate missing files/conversations; returns None if server lacks delta support."""
+        validate_machine_name(machine)
+        validate_generation_id(generation)
+        path = f"/v1/machines/{quote(machine, safe='')}/delta/plan"
+        payload = json.dumps(
+            {"generation": generation, "files": files, "conv_digests": conv_digests},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            data = self._request(
+                "POST", path, data=payload, content_type="application/json", expect_json=True
+            )
+        except BackendRejectedError as exc:
+            if exc.details.get("status") in (404, 405):
+                return None  # older server without delta endpoints
+            raise
+        if not isinstance(data, dict):
+            raise BackendRejectedError("malformed delta plan response from server")
+        return data
+
+    def commit_delta(
+        self, machine: str, base_generation: str, generation: str, delta_bytes: bytes
+    ) -> dict[str, Any]:
+        validate_machine_name(machine)
+        validate_generation_id(base_generation)
+        validate_generation_id(generation)
+        path = (
+            f"/v1/machines/{quote(machine, safe='')}/delta/commit/"
+            f"{quote(base_generation, safe='')}/{quote(generation, safe='')}"
+        )
+        data = self._request(
+            "POST", path, data=delta_bytes, content_type="application/gzip", expect_json=True
+        )
+        if not isinstance(data, dict):
+            raise BackendRejectedError("malformed delta commit response from server")
+        return data
 
 
 def _read_local_manifest(machine_dir: Path) -> dict[str, Any] | None:
@@ -534,6 +580,58 @@ def push_lane(
         if dry_run:
             results.append({"machine": mach, "generation": gen, "action": "would_push"})
             continue
+
+        # Attempt content-addressed HTTP delta sync when remote already has a base generation
+        if (
+            isinstance(backend, AitopsyHttpBackend)
+            and rem is not None
+            and rem.get("status") == "active"
+            and isinstance(rem.get("generation"), str)
+            and not rem.get("object_missing")
+        ):
+            local_idx = compute_machine_delta_index(mdir, expected_lane=manifest_lane)
+            plan = backend.plan_delta(mach, gen, local_idx["files"], local_idx["conv_digests"])
+            if plan is not None and plan.get("already_committed"):
+                results.append({"machine": mach, "generation": gen, "action": "noop"})
+                continue
+            if (
+                plan is not None
+                and not plan.get("need_full")
+                and isinstance(plan.get("base_generation"), str)
+            ):
+                base_gen = str(plan["base_generation"])
+                delta_bytes, delta_sha = build_delta_bundle(
+                    mdir,
+                    expected_lane=manifest_lane,
+                    base_generation=base_gen,
+                    generation=gen,
+                    needed_files=list(plan.get("needed_files") or []),
+                    delete_files=list(plan.get("delete_files") or []),
+                    needed_convs=list(plan.get("needed_convs") or []),
+                    delete_convs=list(plan.get("delete_convs") or []),
+                    max_expanded_bytes=max_expanded,
+                )
+                if len(delta_bytes) <= max_upload:
+                    try:
+                        resp = backend.commit_delta(mach, base_gen, gen, delta_bytes)
+                        results.append({
+                            "machine": mach,
+                            "generation": gen,
+                            "action": "noop" if resp.get("noop") else "pushed",
+                            "mode": "delta",
+                            "bundle_sha256": delta_sha,
+                            "bytes": len(delta_bytes),
+                            "unchanged_files": int(plan.get("unchanged_files") or 0),
+                            "unchanged_convs": int(plan.get("unchanged_convs") or 0),
+                            "upserted_files": len(plan.get("needed_files") or []),
+                            "upserted_convs": len(plan.get("needed_convs") or []),
+                        })
+                        continue
+                    except BackendRejectedError as exc:
+                        if exc.details.get("status") != 409:
+                            raise
+                        # Concurrent push changed base_generation; fall through to full upload
+
         bundle_bytes, bundle_sha = pack_machine_dir(
             mdir, expected_lane=manifest_lane, max_expanded_bytes=max_expanded
         )
@@ -547,6 +645,7 @@ def push_lane(
             "machine": mach,
             "generation": gen,
             "action": "noop" if resp.get("noop") else "pushed",
+            "mode": "full",
             "bundle_sha256": bundle_sha,
             "bytes": len(bundle_bytes),
         })

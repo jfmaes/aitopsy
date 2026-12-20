@@ -1022,7 +1022,8 @@ def _render(
     machine: str,
     *,
     detail: str = "prose",
-) -> tuple[str, dict[str, tuple[str, int]], datetime | None]:
+    session_hashes: tuple[str, ...] = (),
+) -> tuple[str, str, dict[str, tuple[str, int]], datetime | None]:
     """Markdown of one conversation, its active days and its first dated turn."""
     body: list[str] = []
     days: dict[str, tuple[str, int]] = {}
@@ -1152,6 +1153,8 @@ def _render(
         head.append(f"tool_calls: {telem.tool_calls}")
     if telem.tool_errors:
         head.append(f"tool_errors: {telem.tool_errors}")
+    if session_hashes:
+        head.append(f"session_hashes: [{', '.join(session_hashes)}]")
     title_line = _WS.sub(" ", _excerpt(conv.events) or conv.conv_id).strip()
     head.extend(["---", "", f"# {title_line}", ""])
     return "\n".join(head), "\n".join(body), days, first
@@ -1232,8 +1235,22 @@ def _build(
             for ev in telem.events
         ):
             return None, False
+        sid_hashes = tuple(
+            sorted({
+                hashlib.sha256(f"aitopsy-sid-v1:{nid.strip().lower()}".encode()).hexdigest()[:16]
+                for _, nid in item.natives
+                if nid and nid.strip()
+            })
+        )
         head_text, body_text, days, first = _render(
-            conv, telem, item.workspaces, zone, zone_name, machine, detail=detail
+            conv,
+            telem,
+            item.workspaces,
+            zone,
+            zone_name,
+            machine,
+            detail=detail,
+            session_hashes=sid_hashes,
         )
         raw_proj = conv.label.project_id or "unknown"
         raw_cid = conv.conv_id

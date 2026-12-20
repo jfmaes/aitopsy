@@ -371,6 +371,16 @@ def run_status(args: Any, ctx: Any) -> dict[str, Any]:
             "Set to 'hidden' (or 'skip') before enabling MCP or running `aitopsy push --lane open`."
         )
 
+    from aitopsy.commands.hook_cmd import read_hook_sync_state
+
+    hook_sync_entries = list(read_hook_sync_state(ctx.paths.cache_dir).get("entries", {}).values())
+    pending_sync = [e for e in hook_sync_entries if e.get("pending_generation")]
+    if pending_sync:
+        warnings.append(
+            f"SYNC PENDING: {len(pending_sync)} machine push(es) failed and will retry on the "
+            "next `aitopsy hook mirror --push` (run `aitopsy hook status` for details)."
+        )
+
     cfg_info = _config_origin(args, ctx)
     return {
         **cfg_info,
@@ -385,6 +395,7 @@ def run_status(args: Any, ctx: Any) -> dict[str, Any]:
         "sync": {
             "backend": ctx.config.sync.backend,
             "lanes": list(ctx.config.sync.lanes),
+            "pending_pushes": len(pending_sync),
         },
         "harnesses_scanned": do_scan,
         "harnesses_detected": harnesses,

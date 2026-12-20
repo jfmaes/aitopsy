@@ -20,10 +20,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
-from urllib.parse import unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from aitopsy.cf_access import CfAccessVerifier, load_cf_access_config
 from aitopsy.errors import UsageError
+from aitopsy.recall import RecallDbPool, recall_conversations
 from aitopsy.remote.bundle import (
     DEFAULT_MAX_EXPANDED_BYTES,
     DEFAULT_MAX_UPLOAD_BYTES,
@@ -44,6 +45,8 @@ from aitopsy.transcripts_mcp import (
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _GEN_PATH_RE = re.compile(r"^/v1/machines/([^/]+)/generations/([^/]+)$")
+_DELTA_PLAN_PATH_RE = re.compile(r"^/v1/machines/([^/]+)/delta/plan$")
+_DELTA_COMMIT_PATH_RE = re.compile(r"^/v1/machines/([^/]+)/delta/commit/([^/]+)/([^/]+)$")
 _MACH_PATH_RE = re.compile(r"^/v1/machines/([^/]+)$")
 
 
@@ -102,6 +105,8 @@ def make_remote_server(
         allowed_lane=store.manifest_lane,
         machine_dir_resolver=store.resolve_committed_machines,
     )
+    recall_pool = RecallDbPool(allowed_lane=store.manifest_lane)
+    store.add_evict_hook(recall_pool.evict)
 
     def _is_any_known_token(token: str | None) -> bool:
         if not token:
@@ -199,6 +204,30 @@ def make_remote_server(
             path = urlsplit(self.path).path
             if path == "/mcp":
                 self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "POST /mcp only"})
+                return
+            if path == "/v1/changes":
+                ok, code = _authorize_read(self.headers, allow_cf=(store.lane == "open"))
+                if not ok:
+                    self._send_json(code, {"error": "unauthorized"})
+                    return
+                qs = parse_qs(urlsplit(self.path).query)
+                try:
+                    since = int((qs.get("since") or ["0"])[0])
+                    limit = int((qs.get("limit") or ["100"])[0])
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid since or limit"})
+                    return
+                if since < 0 or since > (1 << 62) or limit < 1:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid since or limit"})
+                    return
+                inc_raw = (qs.get("include_text") or ["0"])[0].strip().lower()
+                include_text = inc_raw in ("1", "true", "yes")
+                feed = store.read_changes(
+                    since=since,
+                    limit=limit,
+                    include_text=include_text,
+                )
+                self._send_json(HTTPStatus.OK, feed)
                 return
             if path == "/v1/machines":
                 ok, code = _authorize_read(self.headers)
@@ -357,6 +386,213 @@ def make_remote_server(
             if not self._check_host_and_origin():
                 return
             path = urlsplit(self.path).path
+
+            # 1) Delta negotiation: POST /v1/machines/<machine>/delta/plan
+            dm_plan = _DELTA_PLAN_PATH_RE.match(path)
+            if dm_plan:
+                machine = unquote(dm_plan.group(1))
+                try:
+                    validate_machine_name(machine)
+                except UsageError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                ok, code, msg = _authorize_write(self.headers, machine)
+                if not ok:
+                    self._send_json(code, {"error": msg})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+                    return
+                max_plan = min(max_upload_bytes, 32 * 1024 * 1024)
+                if length <= 0 or length > max_plan:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+                        if length > max_plan
+                        else HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid delta plan payload size"},
+                    )
+                    return
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON"})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON object required"})
+                    return
+                try:
+                    gen = validate_generation_id(str(body.get("generation") or ""))
+                    c_files = body.get("files")
+                    c_convs = body.get("conv_digests")
+                    if not isinstance(c_files, dict) or not isinstance(c_convs, dict):
+                        raise UsageError("delta plan requires 'files' and 'conv_digests' objects")
+                    plan = store.plan_delta(machine, gen, c_files, c_convs)
+                except UsageError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, plan)
+                return
+
+            # 2) Delta commit: POST /v1/machines/<machine>/delta/commit/<base>/<gen>
+            dm_commit = _DELTA_COMMIT_PATH_RE.match(path)
+            if dm_commit:
+                machine = unquote(dm_commit.group(1))
+                base_gen = unquote(dm_commit.group(2))
+                gen = unquote(dm_commit.group(3))
+                try:
+                    validate_machine_name(machine)
+                    validate_generation_id(base_gen)
+                    validate_generation_id(gen)
+                except UsageError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                ok, code, msg = _authorize_write(self.headers, machine)
+                if not ok:
+                    self._send_json(code, {"error": msg})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+                    return
+                if length <= 0:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty request body"})
+                    return
+                if length > max_upload_bytes:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {"error": f"delta exceeds max_upload_bytes ({max_upload_bytes})"},
+                    )
+                    return
+                if not put_sem.acquire(blocking=False):
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"error": "upload concurrency limit reached; retry shortly"},
+                        extra_headers={"Retry-After": "5"},
+                    )
+                    return
+                try:
+                    self.connection.settimeout(60.0)
+                    buf = bytearray()
+                    remaining = length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(put_chunk_bytes, remaining))
+                        if not chunk:
+                            break
+                        if len(buf) + len(chunk) > max_upload_bytes:
+                            self._send_json(
+                                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                {"error": f"delta exceeds max_upload_bytes ({max_upload_bytes})"},
+                            )
+                            return
+                        buf.extend(chunk)
+                        remaining -= len(chunk)
+                    if len(buf) != length:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "truncated upload"})
+                        return
+                    try:
+                        result = store.commit_delta(
+                            machine,
+                            base_gen,
+                            gen,
+                            bytes(buf),
+                            max_upload_bytes=max_upload_bytes,
+                            max_expanded_bytes=max_expanded_bytes,
+                        )
+                    except UsageError as exc:
+                        status = (
+                            HTTPStatus.CONFLICT
+                            if exc.details.get("http_status") == 409
+                            else HTTPStatus.BAD_REQUEST
+                        )
+                        self._send_json(status, {"error": str(exc)})
+                        return
+                    except OSError:
+                        self._send_json(
+                            HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "server storage error"}
+                        )
+                        return
+                finally:
+                    self.connection.settimeout(SOCKET_TIMEOUT_S)
+                    put_sem.release()
+                self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/v1/recall":
+                ok, code = _authorize_read(self.headers, allow_cf=(store.lane == "open"))
+                if not ok:
+                    self._send_json(code, {"error": "unauthorized"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+                    return
+                if length <= 0 or length > 32_768:
+                    self._send_json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+                        if length > 32_768
+                        else HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid recall request size"},
+                    )
+                    return
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON"})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON object required"})
+                    return
+                try:
+                    raw_limit = body.get("limit", 2)
+                    raw_max_chars = body.get("max_chars", 1600)
+                    if (
+                        isinstance(raw_limit, bool)
+                        or not isinstance(raw_limit, int)
+                        or isinstance(raw_max_chars, bool)
+                        or not isinstance(raw_max_chars, int)
+                    ):
+                        raise ValueError("limit and max_chars must be integers")
+                    if not (1 <= raw_limit <= 5) or not (64 <= raw_max_chars <= 32768):
+                        raise ValueError("limit or max_chars out of range")
+                    lim_val = raw_limit
+                    max_c_val = raw_max_chars
+                    raw_excl_c = body.get("exclude_conv_ids", [])
+                    raw_excl_s = body.get("exclude_session_ids", [])
+                    if (
+                        not isinstance(raw_excl_c, list)
+                        or not all(isinstance(c, str) for c in raw_excl_c)
+                        or not isinstance(raw_excl_s, list)
+                        or not all(isinstance(s, str) for s in raw_excl_s)
+                    ):
+                        raise ValueError("exclude lists must be arrays of strings")
+                except (ValueError, TypeError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid recall parameters"})
+                    return
+                query = str(body.get("query") or "")[:2000]
+                res = recall_conversations(
+                    store.resolve_committed_machines(),
+                    query,
+                    pool=recall_pool,
+                    allowed_lane=store.manifest_lane,
+                    project=body.get("project") if isinstance(body.get("project"), str) else None,
+                    project_only=bool(body.get("project_only", False)),
+                    limit=lim_val,
+                    max_chars=max_c_val,
+                    exclude_conv_ids={str(c) for c in raw_excl_c if isinstance(c, str)},
+                    exclude_session_ids={str(s) for s in raw_excl_s if isinstance(s, str)},
+                    include_delegated=bool(body.get("include_delegated", False)),
+                    force=bool(body.get("force", False)),
+                    explain=bool(body.get("explain", False)),
+                )
+                self._send_json(HTTPStatus.OK, {"lane": store.lane, **res})
+                return
+
             if path != "/mcp":
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return

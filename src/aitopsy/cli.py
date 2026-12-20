@@ -304,16 +304,19 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
         (_opt("action", choices=("install", "uninstall", "status")),),
     ),
     "hook": (
-        "Harness lifecycle hooks (session-end, mirror, install, uninstall).",
+        "Harness lifecycle hooks (session-end, mirror, recall, status, install, uninstall).",
         (
-            _opt("action", choices=("session-end", "mirror", "install", "uninstall")),
+            _opt(
+                "action",
+                choices=("session-end", "mirror", "recall", "status", "install", "uninstall"),
+            ),
             _opt("--store", default=None, metavar="ID", help="limit delta to one store"),
             _opt("--harness", default=None, metavar="ID", help="limit hook to one harness"),
             _opt(
                 "--out",
                 default=None,
                 metavar="DIR",
-                help="mirror/install: output dir (default: [transcripts].out)",
+                help="mirror/recall/install: output dir (default: [transcripts].out)",
             ),
             _opt("--machine", default=None, metavar="NAME",
                  help="mirror/install: machine name override"),
@@ -335,10 +338,18 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
                 default="claude",
                 help="install/uninstall: target harness config (default: claude)",
             ),
+            _opt("--recall", action="store_true",
+                 help="install: also wire prompt/startup automagic recall hook"),
+            _opt("--endpoint", default=None, metavar="URL",
+                 help="recall/install: optional remote aitopsy server URL"),
+            _opt("--token-env", dest="token_env", default=None, metavar="ENV",
+                 help="recall/install: env var holding remote bearer token"),
+            _opt("--project-only", dest="project_only", action="store_true",
+                 help="recall/install: restrict recall hits to current workspace project"),
             _opt("--commit", action="store_true",
                  help="install/uninstall: write changes (preview-only unless --commit is set)"),
             _opt("--dir", dest="dir", default=None, metavar="DIR",
-                 help="install/uninstall: base home/project directory override (default: ~)"),
+                 help="install/uninstall/status: base home/project dir override (default: ~)"),
         ),
     ),
     "liveness": (
@@ -685,6 +696,62 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
                  help="maximum unresolved refs / scorecard rows (1-100; default: 20)"),
             _opt("--html", dest="html", default=None, metavar="FILE",
                  help="write a self-contained single-file HTML crime-scene report to FILE"),
+        ),
+    ),
+    "recall": (
+        "Fast direct-FTS5 episodic recall across local mirrors or remote aitopsy server.",
+        (
+            _opt("query", help="topic or prompt to recall relevant past conversations for"),
+            _opt("--out", default=None, metavar="DIR",
+                 help="local transcript mirror root (default: ~/aitopsy-transcripts)"),
+            _opt("--lane", choices=("open", "private"), default="open",
+                 help="lane to query (default: open)"),
+            _opt("--endpoint", default=None, metavar="URL",
+                 help="query remote aitopsy server POST /v1/recall instead of local disk"),
+            _opt("--remote", action="store_true",
+                 help="use configured [sync].endpoint (or private_endpoint for --lane private)"),
+            _opt("--token-env", dest="token_env", default=None, metavar="ENV",
+                 help="env var holding remote bearer token"),
+            _opt("--project", default=None, metavar="NAME",
+                 help="project name boost/filter"),
+            _opt("--project-only", dest="project_only", action="store_true",
+                 help="restrict hits strictly to --project"),
+            _opt("--limit", type=int, default=2, help="maximum hits to return (1-5; default: 2)"),
+            _opt("--max-chars", dest="max_chars", type=int, default=1600,
+                 help="maximum characters in formatted context block (default: 1600)"),
+            _opt("--exclude-conv", dest="exclude_conv", action="append", default=None,
+                 metavar="ID", help="exclude conv_id (repeatable)"),
+            _opt("--exclude-session", dest="exclude_session", action="append", default=None,
+                 metavar="ID", help="exclude native harness session_id (repeatable)"),
+            _opt("--force", action="store_true",
+                 help="disable trivial-prompt and score abstention thresholds"),
+            _opt("--explain", action="store_true",
+                 help="include extracted terms and per-hit score breakdown"),
+        ),
+    ),
+    "changes": (
+        "Incremental deduplicated upsert/withdraw change feed for external RAG consumers.",
+        (
+            _opt("--out", default=None, metavar="DIR",
+                 help="local transcript mirror root (default: ~/aitopsy-transcripts)"),
+            _opt("--lane", choices=("open", "private"), default="open",
+                 help="lane to read (default: open)"),
+            _opt("--endpoint", default=None, metavar="URL",
+                 help="fetch GET /v1/changes from remote aitopsy server"),
+            _opt("--remote", action="store_true",
+                 help="use configured [sync].endpoint (or private_endpoint for --lane private)"),
+            _opt("--token-env", dest="token_env", default=None, metavar="ENV",
+                 help="env var holding remote bearer token"),
+            _opt("--since", type=int, default=0,
+                 help="remote cursor sequence to read changes after (default: 0)"),
+            _opt("--cursor-file", dest="cursor_file", default=None, metavar="FILE",
+                 help="local snapshot cursor file path override"),
+            _opt("--limit", type=int, default=100,
+                 help="maximum change records per page (1-500; default: 100)"),
+            _opt("--include-text", dest="include_text", action="store_true",
+                 help="include bounded sanitized Markdown text for live upsert records"),
+            _opt("--commit", action="store_true",
+                 help="local mode: advance the saved cursor snapshot for emitted records"),
         ),
     ),
     "skill": (
@@ -1156,6 +1223,29 @@ def _emit_error(
             err.write(f"{usage}\n")
 
 
+def _extract_fast_hook_recall_argv(arg_list: list[str]) -> list[str] | None:
+    """Detect ``aitopsy [global-flags] hook recall ...`` without importing heavy CLI modules."""
+    idx = 0
+    prefix_flags: list[str] = []
+    n = len(arg_list)
+    while idx < n:
+        tok = arg_list[idx]
+        if tok == "--json":
+            prefix_flags.append("--json")
+            idx += 1
+        elif tok in ("--config", "--state-dir") and idx + 1 < n:
+            prefix_flags.extend([tok, arg_list[idx + 1]])
+            idx += 2
+        elif tok.startswith(("--config=", "--state-dir=")):
+            prefix_flags.append(tok)
+            idx += 1
+        else:
+            break
+    if idx + 1 < n and arg_list[idx] == "hook" and arg_list[idx + 1] == "recall":
+        return [*prefix_flags, *arg_list[idx + 2 :]]
+    return None
+
+
 def run(
     argv: Sequence[str] | None = None, *, out: TextIO | None = None, err: TextIO | None = None
 ) -> int:
@@ -1163,6 +1253,11 @@ def run(
     out = out if out is not None else sys.stdout
     err = err if err is not None else sys.stderr
     arg_list = list(sys.argv[1:] if argv is None else argv)
+    fast_recall = _extract_fast_hook_recall_argv(arg_list)
+    if fast_recall is not None:
+        from aitopsy.recall_hook import run_hook_recall_cli
+
+        return run_hook_recall_cli(fast_recall, stdout=out)
     as_json = "--json" in arg_list
     command: str | None = None
     try:

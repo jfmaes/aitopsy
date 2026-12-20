@@ -68,9 +68,16 @@ aitopsy find --summary --out ~/aitopsy-transcripts
 # Audit your mirror for unverified "tests pass" claims & harness error rates ($0, zero board)
 aitopsy audit-mirror --out ~/aitopsy-transcripts --html ~/aitopsy-audit.html
 
-# Wire one-shot session-end auto-refresh into Claude, Codex, Antigravity, Cursor & Grok Build
-aitopsy hook install --target all --out ~/aitopsy-transcripts
-aitopsy hook install --target all --out ~/aitopsy-transcripts --commit
+# Wire one-shot session-end auto-refresh + automagic recall into Claude, Codex, Antigravity, Cursor & Grok Build
+aitopsy hook install --target all --out ~/aitopsy-transcripts --recall
+aitopsy hook install --target all --out ~/aitopsy-transcripts --recall --commit
+aitopsy hook status
+
+# Fast direct-FTS5 episodic recall (local mirror or remote aitopsy server)
+aitopsy recall "timeout in sync worker" --out ~/aitopsy-transcripts --explain
+
+# Incremental deduplicated upsert/withdraw feed for external RAG consumers (open/ lane)
+aitopsy changes --out ~/aitopsy-transcripts --commit --json
 
 # Check mirror counts, privacy config, sync backend, and agent skill in <1s
 aitopsy status --out ~/aitopsy-transcripts
