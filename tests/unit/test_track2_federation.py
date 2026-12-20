@@ -60,11 +60,12 @@ def _repo(root: Path, name: str, files: dict[str, str]) -> Path:
     repo = root / name
     repo.mkdir(parents=True)
     _git(repo, "init", "-q")
+    _git(repo, "config", "core.autocrlf", "false")
     _git(repo, "config", "user.email", "dev@example.test")
     _git(repo, "config", "user.name", "dev")
     for rel, text in files.items():
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-        (repo / rel).write_text(text, encoding="utf-8")
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "init")
     return repo
@@ -210,21 +211,23 @@ def test_allow_worktree_reads_untracked_and_modified_exact_files(tmp_path: Path,
     projects = tmp_path / "projects"
     site = _repo(projects, "site", {"README.md": "# Site\n\nCommitted.\n",
                                     "docs/OLD.md": "# Old\n\nUnchanged.\n"})
-    (site / "README.md").write_text("# Site\n\nEdited on disk.\n", encoding="utf-8")
-    (site / "docs" / "BRIEF.md").write_text("# Brief\n\nNew and untracked.\n", encoding="utf-8")
-    (site / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (site / "README.md").write_text("# Site\n\nEdited on disk.\n", encoding="utf-8", newline="\n")
+    (site / "docs" / "BRIEF.md").write_text(
+        "# Brief\n\nNew and untracked.\n", encoding="utf-8", newline="\n"
+    )
+    (site / "AGENTS.md").write_text("# Agents\n", encoding="utf-8", newline="\n")
     (site / "CLAUDE.md").symlink_to("AGENTS.md")  # an untracked symlink is refused
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "secret.md").write_text("# Outside the checkout\n", encoding="utf-8")
+    (outside / "secret.md").write_text("# Outside the checkout\n", encoding="utf-8", newline="\n")
     (site / "docs" / "LINK.md").symlink_to(outside / "secret.md")
     (site / "ext").symlink_to(outside)  # a symlinked directory must not escape the checkout
     (site / "clientco").mkdir()
-    (site / "clientco" / "notes.md").write_text("# Never read\n", encoding="utf-8")
+    (site / "clientco" / "notes.md").write_text("# Never read\n", encoding="utf-8", newline="\n")
     strict = _repo(projects, "strict", {"README.md": "# Strict\n\nCommitted.\n"})
-    (strict / "README.md").write_text("# Strict\n\nDRAFT\n", encoding="utf-8")
+    (strict / "README.md").write_text("# Strict\n\nDRAFT\n", encoding="utf-8", newline="\n")
     (strict / "docs").mkdir()
-    (strict / "docs" / "BRIEF.md").write_text("# Untracked\n", encoding="utf-8")
+    (strict / "docs" / "BRIEF.md").write_text("# Untracked\n", encoding="utf-8", newline="\n")
     manifest = load_manifest(_wt_manifest(tmp_path / "m.toml", projects, """
 [[federation.sources]]
 repo = "site"
@@ -324,7 +327,7 @@ def test_local_canonical_lifecycle(tmp_path: Path, kind: str) -> None:
         assert not destination.exists()
         assert set(_statuses(publish(docs)).values()) == {"created"}
         assert set(_statuses(publish(docs)).values()) == {"unchanged"}
-        (repo / "README.md").write_text("# Updated docs\n", encoding="utf-8")
+        (repo / "README.md").write_text("# Updated docs\n", encoding="utf-8", newline="\n")
         _git(repo, "commit", "-qam", "update")
         assert _statuses(publish(docs))["sample/README.md"] == "updated"
         prune = publish(["README.md"], purge_missing=True)

@@ -17,6 +17,7 @@ import contextlib
 import itertools
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,10 +29,24 @@ from aitopsy.errors import AccessError, BoardBusyError
 
 BUSY_TIMEOUT_MS = 5000
 _savepoint_ids = itertools.count(1)
+_clock_lock = threading.Lock()
+_last_utc_us = 0
 
 
 def utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    """UTC ISO-8601 timestamp with microsecond precision, strictly monotonic per process."""
+    global _last_utc_us
+    now_us = time.time_ns() // 1000
+    with _clock_lock:
+        if now_us <= _last_utc_us:
+            now_us = _last_utc_us + 1
+        _last_utc_us = now_us
+    sec, us = divmod(now_us, 1_000_000)
+    return (
+        datetime.fromtimestamp(sec, tz=UTC)
+        .replace(microsecond=us)
+        .strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    )
 
 
 def epoch_now() -> float:

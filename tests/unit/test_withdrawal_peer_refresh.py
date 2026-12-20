@@ -766,3 +766,16 @@ def test_unrelated_compartments_add_no_work_to_a_refresh(
     small, large = measured[2], measured[400]
     assert large["statements"] == small["statements"] > 0, measured
     assert large["steps"] <= 2 * small["steps"], measured
+
+
+def test_utc_now_iso_strictly_monotonic_under_coarse_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even when wall-clock time_ns repeats (Windows py3.11/3.12 15.6ms ticks), timestamps order."""
+    from aitopsy.board import connection
+
+    frozen = 1_797_768_000_123_456_000
+    monkeypatch.setattr(connection.time, "time_ns", lambda: frozen)
+    monkeypatch.setattr(connection, "_last_utc_us", 0)
+    stamps = [connection.utc_now_iso() for _ in range(5)]
+    assert stamps == sorted(set(stamps)) and len(stamps) == 5
+    assert stamps[0] == "2026-12-20T12:00:00.123456Z"
+    assert stamps[1] == "2026-12-20T12:00:00.123457Z"

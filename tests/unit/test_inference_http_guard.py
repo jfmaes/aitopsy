@@ -31,10 +31,21 @@ class _Hop(BaseHTTPRequestHandler):
         pass
 
     def _go(self) -> None:
+        # Drain request body before replying; on BSD/macOS closing a socket with unread
+        # POST bytes sends TCP RST (Errno 54) before the client can read the 302 status.
+        raw_len = self.headers.get("Content-Length")
+        if raw_len:
+            try:
+                length = int(raw_len)
+            except ValueError:
+                length = 0
+            if length > 0:
+                self.rfile.read(length)
         type(self).seen.append({"path": self.path, "auth": self.headers.get("Authorization")})
         if self.path.startswith("/hop"):
             self.send_response(302)
             self.send_header("Location", type(self).target + "/landing")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         raw = json.dumps({"data": [{"index": 0, "embedding": [1.0, 0.0]}]}).encode()
