@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://github.com/jfmaes/aitopsy/releases/download/v0.2.0/aitopsy-banner.png" alt="aitopsy — forensic flight recorder for AI coding agent transcripts" width="100%" />
+  <img src="https://raw.githubusercontent.com/jfmaes/aitopsy/assets/aitopsy-banner.png" alt="aitopsy — forensic flight recorder for AI coding agent transcripts" width="100%" />
 </p>
 
 # aitopsy
@@ -33,7 +33,7 @@ The demo builds two synthetic Claude Code sessions in a temporary folder, runs `
 
 ## Install
 
-Available on [PyPI](https://pypi.org/project/aitopsy/) (or verify the wheel against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/tag/v0.3.2)):
+Available on [PyPI](https://pypi.org/project/aitopsy/) (or verify the wheel against `SHA256SUMS` on [Releases](https://github.com/jfmaes/aitopsy/releases/latest)):
 
 ```bash
 # Recommended (uv)
@@ -82,7 +82,7 @@ aitopsy transcripts-mcp --root ~/aitopsy-transcripts/open --stdio
 aitopsy skill install
 ```
 
-Configure lane routing in `~/.config/aitopsy/config.toml` (see [`examples/config.example.toml`](examples/config.example.toml)):
+Configure lane routing in `~/.config/aitopsy/config.toml` (see [`examples/config.example.toml`](https://github.com/jfmaes/aitopsy/blob/main/examples/config.example.toml)):
 
 ```toml
 [transcripts]
@@ -128,7 +128,7 @@ aitopsy proposals list --ranked --status OPEN --state-dir ~/aitopsy-trial/state 
 aitopsy apply --proposal "$PROPOSAL_ID" --preview --state-dir ~/aitopsy-trial/state --json
 ```
 
-When you want LLM distillation (project fold, chronological decision supersession, BYO-RAG sync), `aitopsy` supports local OpenAI-compatible servers (`vLLM`, `SGLang`, `llama.cpp`, `Ollama`), zero-API pull workers (`work_pull` via your coding agent subscription), or cloud APIs behind an explicit egress airlock. See [docs/onboarding.md](docs/onboarding.md).
+When you want LLM distillation (project fold, chronological decision supersession, BYO-RAG sync), `aitopsy` supports local OpenAI-compatible servers (`vLLM`, `SGLang`, `llama.cpp`, `Ollama`), zero-API pull workers (`work_pull` via your coding agent subscription), or cloud APIs behind an explicit egress airlock. See [docs/onboarding.md](https://github.com/jfmaes/aitopsy/blob/main/docs/onboarding.md).
 
 ---
 
@@ -139,7 +139,7 @@ When you want LLM distillation (project fold, chronological decision supersessio
 | **CLI & IDE agents** | Claude Code, Codex (rollouts + SQLite), Cursor, OpenCode (v1 & v2), T3 Code, Antigravity (SQLite + `.pb`), Gemini CLI, Grok Build, VS Code Chat, Aider, Claude Desktop |
 | **Official web exports** | ChatGPT (`conversations.json`), Claude.ai, Grok, Gemini, Perplexity (`import-export` or `Downloads`/`Desktop`/`inbox_dir`) |
 
-Full adapter matrix and snapshot methods: [docs/source-support.md](docs/source-support.md).
+Full adapter matrix and snapshot methods: [docs/source-support.md](https://github.com/jfmaes/aitopsy/blob/main/docs/source-support.md).
 
 ---
 
@@ -148,7 +148,7 @@ Full adapter matrix and snapshot methods: [docs/source-support.md](docs/source-s
 - **Zero core dependencies:** `pyproject.toml` declares `dependencies = []`. Optional vector/protobuf extras lazy-import and fail fast with exit code `3` when called uninstalled.
 - **Read-only on live stores:** Active SQLite databases are snapshotted via SQLite's online backup API (or stabilized WAL replay); JSONL logs freeze at open-time length.
 - **Monotonic privacy lanes (`cloud < local_only < private`):** `allow_cloud_egress = false` by default; `isolated = "skip"` leaves excluded/restricted client folders unread; restrictions propagate monotonically across copies, forks, and sub-agents (`skip > hidden > open`).
-- **Fixed-point masking on `open/`:** API keys, bearer tokens, private keys, private IPs, home paths, internal hostnames, card numbers, and IBANs are masked before writing `open/`. Pattern masking cannot catch secrets written in plain prose — read [Known limits](docs/transcripts.md#known-limits) before syncing `open/` off-box.
+- **Fixed-point masking on `open/`:** API keys, bearer tokens, private keys, private IPs, home paths, internal hostnames, card numbers, and IBANs are masked before writing `open/`. Pattern masking cannot catch secrets written in plain prose — read [Known limits](https://github.com/jfmaes/aitopsy/blob/main/docs/transcripts.md#known-limits) before syncing `open/` off-box.
 - **Consent-gated mutations:** `aitopsy apply` is a zero-write preview unless `--commit` is passed; committed edits are journaled and reversible with `aitopsy revert`.
 
 ---
@@ -157,18 +157,18 @@ Full adapter matrix and snapshot methods: [docs/source-support.md](docs/source-s
 
 | Guide | What it covers |
 |---|---|
-| [docs/transcripts.md](docs/transcripts.md) | Stateless Markdown mirror (`open/` vs `hidden/`), `[transcripts]` config, `telemetry.sqlite` schema, multi-PC sync, `transcripts-mcp`, and known limits |
-| [docs/remote-sync.md](docs/remote-sync.md) | Optional central `aitopsy server` (`--lane open` / `private`), `push`/`pull`, S3/Azure Blob backends, and private remote LanceDB |
-| [skills/aitopsy/SKILL.md](skills/aitopsy/SKILL.md) | Bundled AI Agent Skill (`aitopsy skill install`) for Claude Code, Codex, Cursor, and OpenCode |
-| [docs/cli-and-config.md](docs/cli-and-config.md) | Every subcommand, flag, exit code (`0`–`6`), environment variable, and `config.toml` key |
-| [docs/lessons-and-loss-review.md](docs/lessons-and-loss-review.md) | Verified `lessons`, `review-loss`, `review-signals`, and `review-repeats` |
-| [docs/onboarding.md](docs/onboarding.md) | `S0`–`S10` onboarding loop, `work_pull` workers, and local GPU setup |
-| [docs/architecture.md](docs/architecture.md) | Snapshot safety, identity collapse, privacy lattice, Map/Fold/Compile, and invariants `I1`–`I18` |
-| [docs/source-support.md](docs/source-support.md) | Supported store layouts across Linux, WSL2, macOS, and Windows |
-| [docs/plugin-abi.md](docs/plugin-abi.md) | Third-party source, inference, embedder, and sink plugins (`aitopsy adapter`) |
-| [docs/exports/](docs/exports/chatgpt.md) | Step-by-step export guides for ChatGPT, Claude.ai, Grok, Gemini, and Perplexity |
-| [SECURITY.md](SECURITY.md) & [CONTRIBUTING.md](CONTRIBUTING.md) | Threat model, OSS hygiene gate (`scripts/check_hygiene.py --public`), and contributor tests |
+| [docs/transcripts.md](https://github.com/jfmaes/aitopsy/blob/main/docs/transcripts.md) | Stateless Markdown mirror (`open/` vs `hidden/`), `[transcripts]` config, `telemetry.sqlite` schema, multi-PC sync, `transcripts-mcp`, and known limits |
+| [docs/remote-sync.md](https://github.com/jfmaes/aitopsy/blob/main/docs/remote-sync.md) | Optional central `aitopsy server` (`--lane open` / `private`), `push`/`pull`, S3/Azure Blob backends, and private remote LanceDB |
+| [skills/aitopsy/SKILL.md](https://github.com/jfmaes/aitopsy/blob/main/skills/aitopsy/SKILL.md) | Bundled AI Agent Skill (`aitopsy skill install`) for Claude Code, Codex, Cursor, and OpenCode |
+| [docs/cli-and-config.md](https://github.com/jfmaes/aitopsy/blob/main/docs/cli-and-config.md) | Every subcommand, flag, exit code (`0`–`6`), environment variable, and `config.toml` key |
+| [docs/lessons-and-loss-review.md](https://github.com/jfmaes/aitopsy/blob/main/docs/lessons-and-loss-review.md) | Verified `lessons`, `review-loss`, `review-signals`, and `review-repeats` |
+| [docs/onboarding.md](https://github.com/jfmaes/aitopsy/blob/main/docs/onboarding.md) | `S0`–`S10` onboarding loop, `work_pull` workers, and local GPU setup |
+| [docs/architecture.md](https://github.com/jfmaes/aitopsy/blob/main/docs/architecture.md) | Snapshot safety, identity collapse, privacy lattice, Map/Fold/Compile, and invariants `I1`–`I18` |
+| [docs/source-support.md](https://github.com/jfmaes/aitopsy/blob/main/docs/source-support.md) | Supported store layouts across Linux, WSL2, macOS, and Windows |
+| [docs/plugin-abi.md](https://github.com/jfmaes/aitopsy/blob/main/docs/plugin-abi.md) | Third-party source, inference, embedder, and sink plugins (`aitopsy adapter`) |
+| [docs/exports/](https://github.com/jfmaes/aitopsy/blob/main/docs/exports/chatgpt.md) | Step-by-step export guides for ChatGPT, Claude.ai, Grok, Gemini, and Perplexity |
+| [SECURITY.md](https://github.com/jfmaes/aitopsy/blob/main/SECURITY.md) & [CONTRIBUTING.md](https://github.com/jfmaes/aitopsy/blob/main/CONTRIBUTING.md) | Threat model, OSS hygiene gate (`scripts/check_hygiene.py --public`), and contributor tests |
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/jfmaes/aitopsy/blob/main/LICENSE)

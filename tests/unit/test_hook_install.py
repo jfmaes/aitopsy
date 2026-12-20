@@ -379,3 +379,28 @@ def test_hook_mirror_protocol_stdout_and_windows_quoting(
     assert "'" not in win_cmd
     assert '"' in win_cmd
     assert _is_aitopsy_mirror_cmd(win_cmd)
+    # Cross-platform Windows executable path detection (hand-edited Windows config read on POSIX)
+    assert _is_aitopsy_mirror_cmd(r'"C:\Program Files\aitopsy\aitopsy.exe" hook mirror --detach')
+
+
+def test_pypi_listing_metadata_and_readme_links() -> None:
+    """pyproject.toml and README.md stay clean for PyPI rendering (no 404 relative links)."""
+    import re
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[2]
+    meta = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert meta.get("authors"), "pyproject.toml must declare authors for PyPI metadata"
+    urls = meta.get("urls") or {}
+    for key in ("Homepage", "Repository", "Documentation", "Issues"):
+        assert urls.get(key, "").startswith("https://"), f"missing project.urls.{key}"
+
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert "raw.githubusercontent.com/jfmaes/aitopsy/assets/aitopsy-banner.png" in readme
+    assert "releases/download/v0.2.0/aitopsy-banner.png" not in readme
+    # Every markdown link target in README must be absolute (http/https/mailto) or anchor-only
+    for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", readme):
+        href = match.group(1).strip()
+        assert href.startswith(("https://", "http://", "#", "mailto:")), (
+            f"relative README link breaks on PyPI: {href!r}"
+        )

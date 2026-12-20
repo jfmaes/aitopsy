@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.3 (2026-12-20)
+
+PyPI package listing polish and minor hook-installer hardening.
+
+### Packaging & PyPI listing
+- Added `authors`, `[project.urls]` (Homepage, Repository, Documentation, Changelog, Issues,
+  Launch Post), and `Development Status :: 4 - Beta` classifier to `pyproject.toml`.
+- Switched README banner URL to `raw.githubusercontent.com/jfmaes/aitopsy/assets/aitopsy-banner.png`
+  (`image/png` content-type, compatible with PyPI's image proxy) while keeping `main` and release
+  archives binary-free.
+- Converted all relative README links to absolute GitHub URLs so every link resolves cleanly on
+  PyPI as well as GitHub.
+
+### Hook installer polish
+- `_is_aitopsy_mirror_cmd` now also checks `ntpath.basename` so Windows-quoted paths
+  (`"C:\Program Files\aitopsy\aitopsy.exe" hook mirror`) are recognized on POSIX hosts too.
+- `hook uninstall --target grok` only increments `writes` when deleting the empty
+  `aitopsy-mirror.json` file succeeds.
+
 ## 0.3.2 (2026-12-20)
 
 First-class lifecycle hook support for Antigravity, Cursor, and Grok Build alongside Claude Code

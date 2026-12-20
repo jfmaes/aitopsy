@@ -22,6 +22,7 @@ import contextlib
 import copy
 import difflib
 import json
+import ntpath
 import os
 import shlex
 import subprocess
@@ -104,8 +105,12 @@ def _is_aitopsy_mirror_cmd(command: Any) -> bool:
         if len(tokens) < 3:
             continue
         first = tokens[0].strip('"').strip("'")
-        prog = Path(first).name.lower()
-        if prog in ("aitopsy", "aitopsy.exe") and tokens[1] == "hook" and tokens[2] == "mirror":
+        progs = (Path(first).name.lower(), ntpath.basename(first).lower())
+        if (
+            any(p in ("aitopsy", "aitopsy.exe") for p in progs)
+            and tokens[1] == "hook"
+            and tokens[2] == "mirror"
+        ):
             return True
     return False
 
@@ -535,11 +540,14 @@ def _run_hook_mutation(
                 continue
             p = Path(plan["path"])
             if plan.get("_delete_file"):
-                with contextlib.suppress(OSError):
+                try:
                     p.unlink()
+                except OSError:
+                    continue
+                writes += 1
             else:
                 _atomic_write_json_file(p, str(plan["_after_text"]))
-            writes += 1
+                writes += 1
 
     def _hint_cmd(hint_action: str) -> str:
         parts = ["aitopsy"]
