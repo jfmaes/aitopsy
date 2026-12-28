@@ -384,8 +384,8 @@ def test_stream_is_lazy_and_buffer_bounded(tmp_path: Path, monkeypatch: pytest.M
     consumed: list[int] = []
     real = codex_mod.iter_jsonl
 
-    def counting(p: Path) -> Any:
-        for row in real(p):
+    def counting(p: Path, *, max_line_bytes: int) -> Any:
+        for row in real(p, max_line_bytes=max_line_bytes):
             consumed.append(row[0])
             yield row
 
