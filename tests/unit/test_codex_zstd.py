@@ -193,3 +193,42 @@ def test_expansion_limit_covers_skipped_lines(
         _util.validate_zstd(path)
     with pytest.raises(ValueError, match="exceeds size limit"):
         list(_util.iter_jsonl(path, max_line_bytes=8))
+
+
+def _tool_output_line(size: int) -> bytes:
+    start = (b'{"timestamp":"2026-01-01T10:00:00Z","type":"response_item","payload":'
+             b'{"type":"custom_tool_call_output","call_id":"call-one","output":"LARGE-CANARY')
+    end = b'"}}\n'
+    return start + b'x' * (size - len(start) - len(end)) + end
+
+
+def test_large_tool_output_in_archive_preserves_evidence_and_prose(
+    tmp_path: Path, zstd: ModuleType,
+) -> None:
+    src = _codex(tmp_path / "writer", tmp_path / "app", _sid(1), _talk(1))
+    row = _tool_output_line(21 * 1024**2)
+    raw = src.read_bytes() + row + b'{"type":"event_msg","payload":{"type":"token_count"}}\n'
+    home, out = tmp_path / "home", tmp_path / "mirror"
+    path = _archive(home, src, zstd.compress(raw))
+    result = _run(home, out, None, _cfg())
+    assert result["complete"] and result["unreadable"] == 0, result["issues"]
+    assert result["conversations"]["open"] == 1
+    assert b"LARGE-CANARY" not in b"".join(_md(out / "open").values())
+    tool = list(CodexAdapter()._read_rollout(path, path.name))[-1]
+    assert tool["author"] == "tool_result"
+    assert tool["object_hash"] == hashlib.sha256(row.rstrip()).hexdigest()
+
+
+def test_large_tool_output_still_bounded_and_invalid_json_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aitopsy.sources import codex
+
+    home = tmp_path / "home"
+    src = _codex(home, tmp_path / "app", _sid(1), _talk(1))
+    base = src.read_bytes()
+    monkeypatch.setattr(codex, "MAX_TOOL_OUTPUT_LINE_BYTES", 1024)
+    for row in (_tool_output_line(2048), _tool_output_line(900)[:-5] + b"\n"):
+        src.write_bytes(base + row)
+        result = _run(home, tmp_path / "mirror", None, _cfg())
+        assert not result["complete"] and result["open_frozen"] and result["unreadable"] == 1

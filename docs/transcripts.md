@@ -93,7 +93,9 @@ Pushing an open category requires `--allow-isolated-open`.
 is true, the export was incomplete. Its open candidates were not published.
 Codex compressed rollouts (`.jsonl.zst`) use Python 3.14+ or the optional
 `aitopsy[zstd]` extra on earlier Python versions. The decoder streams each archive
-with a 64 MiB window limit and a 4 GiB limit on expanded bytes. A missing decoder,
+with a 64 MiB window limit and a 4 GiB limit on expanded bytes. Codex tool results
+can occupy up to 32 MiB per JSONL record. Other rows retain the 16 MiB limit.
+A missing decoder,
 damaged archive or exceeded limit makes the export incomplete.
 
 The result reports these as counts by reason (`not_written`, `hidden`), never as names.

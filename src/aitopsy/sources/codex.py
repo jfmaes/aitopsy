@@ -49,6 +49,7 @@ from aitopsy.sources import codex_history as history
 from aitopsy.sources import codex_state as state
 from aitopsy.sources._base import BaseAdapter, make_record
 from aitopsy.sources._util import (
+    MAX_JSONL_LINE_BYTES,
     content_privacy,
     flatten_content,
     holds_private_payload,
@@ -76,6 +77,8 @@ _CALL_TYPES = frozenset(
     {"function_call", "custom_tool_call", "local_shell_call", "web_search_call", "tool_search_call"}
 )
 _OUTPUT_TYPES = frozenset({"function_call_output", "custom_tool_call_output", "tool_search_output"})
+# Rollouts can embed an entire tool result in a single JSON string.
+MAX_TOOL_OUTPUT_LINE_BYTES = 32 * 1024**2
 _LEGACY_ITEM_TYPES = frozenset({"message", "reasoning", *_CALL_TYPES, *_OUTPUT_TYPES})
 # Records held back behind an assistant/tool-call turn awaiting its ``token_count`` event
 # (the turn first); a full buffer is released with the turn's usage unattributed.
@@ -376,7 +379,15 @@ class CodexAdapter(BaseAdapter):
         pending: list[dict[str, Any]] = []  # [model record awaiting usage, *later records]
         seen_token_totals: set[tuple[tuple[str, int], ...]] = set()
         compressed = rel.endswith(".jsonl.zst")
-        for line_no, start, end, raw, obj in iter_jsonl(path):
+        for line_no, start, end, raw, obj in iter_jsonl(
+            path, max_line_bytes=MAX_TOOL_OUTPUT_LINE_BYTES,
+        ):
+            # Keep the standard limit on headers, messages and all other records.
+            if end - start > MAX_JSONL_LINE_BYTES + 1 and isinstance(obj, dict):
+                item = obj.get("payload") if obj.get("type") == "response_item" else obj
+                if not (isinstance(item, dict) and isinstance(item.get("type"), str)
+                        and item["type"] in _OUTPUT_TYPES and "output" in item):
+                    obj = None
             locator = f"{rel}#L{line_no}"
             # A compressed frame has no physical byte range for an individual JSONL row.
             pos = {"raw": raw, "locator": locator}
