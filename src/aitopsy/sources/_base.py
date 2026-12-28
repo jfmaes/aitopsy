@@ -36,6 +36,7 @@ from aitopsy.domain.source import (
     StoreStatus,
 )
 from aitopsy.errors import AitopsyError, UsageError
+from aitopsy.evidence.provenance import TRUSTED_PATH_KEYS
 from aitopsy.snapshot import frozen_files, frozen_listing, take_snapshot
 from aitopsy.snapshot._common import is_sha256, utc_now_iso
 from aitopsy.snapshot.jsonl_freeze import rel_matches
@@ -50,7 +51,8 @@ DIGEST_META_KEYS = (
     "author_verified", "author_unverified", "untrusted_export", "isMeta", "is_meta",
     "isCompactSummary", "isSidechain", "is_sidechain", "delegation_id", "peer_thread_id",
     "pasted_contents", "has_pasted", "is_paste", "pasted", "provider_session_id",
-    "providerSessionId", "parent_session_id", "parentSessionId", "cwd", "uuid", "model",
+    "providerSessionId", "parent_session_id", "parentSessionId", *TRUSTED_PATH_KEYS,
+    "uuid", "model",
     "command", "cmd", "exit_code", "tool", "tool_name", "path", "file_path", "approval",
     "approval_status", "unparseable", "project", "project_hint", "label", "labels",
 )

@@ -545,7 +545,7 @@ expect `additions` `0`. See [carrying withdrawals](carry-withdrawals.md).
 ```text
 aitopsy transcripts --out DIR [--hide-list FILE] [--root DIR]... [--tz ZONE] [--machine NAME]
                     [--source NAME]... [--isolated {skip,hidden,open}]
-                    [--unknown-workspace {skip,hidden,open}] [--tool-paths {skip,hidden,open}]
+                    [--unknown-workspace {skip,hidden,open}] [--unknown-model {hidden,open}] [--tool-paths {skip,hidden,open}]
                     [--detail {prose,full}] [--json]
 ```
 
@@ -582,9 +582,11 @@ conversations with no workspace on record are not written (and excluded stores a
 opened). Pass `--unknown-workspace {skip,hidden,open}` and `--tool-paths
 {skip,hidden,open}` (or set `[transcripts].unknown_workspace` and
 `[transcripts].tool_paths`) to route workspace-less chats and incidental tool-path touches
-independently (for example to `hidden/` while keeping `isolated = "skip"`). Across copies,
-forks, and parent/sub-agent trees, the strictest effective policy (`skip > hidden > open`)
-always wins. Any `open/` masking failure moves the full conversation (and its
+independently (for example to `hidden/` while keeping `isolated = "skip"`).
+`--unknown-model {hidden,open}` controls replies with missing model metadata in stores
+that can run local models. A missing workspace never overrides a restricted project key
+or tool path. Explicit restrictions propagate to linked copies, forks and subagents.
+A missing workspace alone does not affect a sibling with a known workspace. Any `open/` masking failure moves the full conversation (and its
 copies/forks) to `hidden/` across both Markdown and `telemetry.sqlite`. See
 [transcripts.md](transcripts.md).
 
@@ -598,7 +600,7 @@ aitopsy transcripts-mcp --root DIR [--host HOST] [--port PORT] [--cf-access-conf
 Serves a single exported transcript lane directory (point `--root` at `<out>/open`; the
 server refuses paths containing `hidden/` or `private/` lane folders) over read-only MCP
 (`list_days`, `search_transcripts`, `read_transcript`, `query_events`,
-`summarize_telemetry`). Like `mcp serve`, `transcripts-mcp`
+`summarize_telemetry`, `recall_transcripts`, `recall_evidence`). Like `mcp serve`, `transcripts-mcp`
 speaks MCP JSON-RPC directly and rejects `--json` with exit code `2`.
 
 - `--root DIR` (required): exported `open/` directory to serve.
@@ -1128,6 +1130,7 @@ re-checks bucket eligibility (`route.bucket_not_eligible`), lane
 |---|---|---|---|
 | `isolated` | str | `"skip"` | `skip`, `hidden`, `open`. Policy for excluded/restricted workspaces and project keys (overridden by `--isolated`). When `"skip"`, excluded stores/folders remain unread. |
 | `unknown_workspace` | str? | unset | `skip`, `hidden`, `open`. Policy for chats with no workspace on record (e.g. web exports); inherits effective `isolated` when unset (overridden by `--unknown-workspace`). |
+| `unknown_model` | str? | unset | `hidden` or `open` for replies with no recorded model in local-capable stores. Defaults to hidden unless the effective isolation mode is open. Override with `--unknown-model`. |
 | `tool_paths` | str? | unset | `skip`, `hidden`, `open`. Policy for ordinary-workspace chats whose tool calls touched an excluded or restricted path; inherits effective `isolated` when unset (overridden by `--tool-paths`). |
 | `detail` | str | `"prose"` | `prose`, `full`. Default detail level for `aitopsy transcripts` (overridden by `--detail`). |
 | `out` | str? | unset | Default mirror directory used by `aitopsy hook mirror` when `--out` is omitted. |

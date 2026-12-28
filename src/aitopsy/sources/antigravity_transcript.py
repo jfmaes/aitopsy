@@ -20,7 +20,6 @@ status only: ``exit_code`` (``0`` kept), ``is_error``, ``tool_status`` and bound
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -32,6 +31,7 @@ from aitopsy.sources._base import make_record
 from aitopsy.sources._util import (
     first_str,
     iso_ts,
+    local_workspace_path,
     tool_meta,
     usage_tokens,
     visible_tool_output,
@@ -82,12 +82,25 @@ def is_admitted_brain_member(rel: str) -> bool:
     return True
 
 
+_CWD_KEYS = (
+    "cwd", "working_directory", "workingDirectory", "workspace_path", "workspacePath",
+    "workspace_root", "workspaceRoot", "workspace", "project_root", "projectRoot",
+)
+
+
 def _host_cwd(obj: dict[str, Any]) -> str | None:
-    """Only transport fields may bind a workspace. Prompt text is untrusted."""
-    for source in (obj, obj.get("metadata")):
-        path = first_str(source, "cwd", "working_directory", "workspace_path")
-        if path and re.match(r"^(?:/|[A-Za-z]:[\\/])", path) and not re.search(r"[\x00\r\n]", path):
-            return path
+    """Only complete, absolute transport paths may bind a workspace, never prompt text."""
+    clipped = join.truncated_fields(obj)
+    if "*" in clipped:
+        return None
+    for source in (obj, None if "metadata" in clipped else obj.get("metadata")):
+        if not isinstance(source, dict):
+            continue
+        for key in _CWD_KEYS:
+            if source is obj and key.lower() in clipped:
+                continue
+            if path := local_workspace_path(source.get(key)):
+                return path
     return None
 
 
@@ -352,7 +365,9 @@ def read_transcript_files(
                               text="", kind=MessageKind.META, meta={"unparseable": True}, **pos)
             seq += 1
             continue
-        cwd = _host_cwd(obj) or cwd
+        # A proven full-row match may carry just the missing prose, without the
+        # workspace that was recorded alongside it in the compact log.
+        cwd = _host_cwd(obj) or (compact and _host_cwd(compact)) or cwd
         rtype = join.rtype(obj)
         ts = iso_ts(next((obj[k] for k in ("created_at", "createdAt", "ts", "timestamp")
                           if obj.get(k) is not None), None))
@@ -361,8 +376,14 @@ def read_transcript_files(
             "schema": "transcript-v1",
             "step_type": rtype,
         }
-        if isinstance(obj.get("model"), str) and obj["model"].strip():
-            meta["model"] = obj["model"].strip()
+        for row in (obj, compact):
+            name = first_str(row, "model")
+            if not name or not name.strip() or join.truncated_fields(row) & {"model", "*"}:
+                continue
+            # Telemetry prefers the full row. Privacy checks inspect both model
+            # fields, so a conflicting compact declaration cannot hide a local model.
+            if meta.setdefault("model", name.strip()) != name.strip():
+                meta["model_id"] = name.strip()
         if cwd:
             meta["cwd"] = cwd
         if rtype in join.USER_TYPES:

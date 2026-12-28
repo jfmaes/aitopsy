@@ -32,6 +32,7 @@ Issues = "https://github.com/jfmaes/aitopsy/issues"
 "Launch Post" = "https://jfmaes.me/blog/aitopsy-your-ai-chat-history-is-a-crime-scene"
 
 [project.optional-dependencies]
+zstd = ["backports.zstd>=1.0; python_version < '3.14'"]
 protobuf = ["protobuf>=4.25"]
 local-embed = ["sentence-transformers>=3.0"]
 qdrant = ["qdrant-client>=1.9"]

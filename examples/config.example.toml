@@ -138,11 +138,12 @@ audit_rate = 0.05
 
 [transcripts]
 # Policy for `aitopsy transcripts` (stateless Markdown + telemetry.sqlite mirror).
-# CLI flags (--isolated, --unknown-workspace, --tool-paths, --detail) override these per run.
+# CLI flags (--isolated, --unknown-workspace, --unknown-model, --tool-paths, --detail) override these per run.
 #
 #   isolated           excluded/restricted workspaces & project keys: "skip" | "hidden" | "open"
 #                      ("skip" never opens excluded stores/folders and writes nothing for them)
 #   unknown_workspace  chats with no workspace on record (e.g. web exports); defaults to isolated
+#   unknown_model      replies missing a model in local-capable stores: "hidden" | "open"
 #   tool_paths         ordinary-workspace chats whose tool calls touched an excluded/restricted
 #                      path; defaults to isolated
 #   detail             "prose" (visible turns + structured facets) | "full" (+ sanitized reasoning & tool I/O)
@@ -150,6 +151,7 @@ audit_rate = 0.05
 #   hide               conversation/project/workspace globs kept in hidden/ (merged with hide.txt)
 isolated = "skip"
 # unknown_workspace = "hidden"
+# unknown_model = "hidden"
 # tool_paths = "hidden"
 detail = "prose"
 local_models = []

@@ -176,11 +176,13 @@ class TranscriptsConfig:
     CHOICES: ClassVar[dict[str, tuple[str, ...]]] = {
         "isolated": ("skip", "hidden", "open"),
         "unknown_workspace": ("skip", "hidden", "open"),
+        "unknown_model": ("hidden", "open"),
         "tool_paths": ("skip", "hidden", "open"),
         "detail": ("prose", "full"),
     }
     isolated: str = "skip"
     unknown_workspace: str | None = None
+    unknown_model: str | None = None
     tool_paths: str | None = None
     detail: str = "prose"
     out: str | None = None

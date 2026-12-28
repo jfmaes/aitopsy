@@ -174,6 +174,7 @@ def run_transcripts(args: Any, ctx: Any) -> dict[str, Any]:
         sources=tuple(srcs) if srcs else SOURCES,
         isolated=getattr(args, "isolated", None),
         unknown_workspace=getattr(args, "unknown_workspace", None),
+        unknown_model=getattr(args, "unknown_model", None),
         tool_paths=getattr(args, "tool_paths", None),
         detail=detail,
         explain=bool(getattr(args, "explain", False)),

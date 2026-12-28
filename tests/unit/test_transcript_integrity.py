@@ -94,6 +94,67 @@ def test_user_prose_cannot_set_workspace_or_promote_handoff(tmp_path):
     assert classify(MessageEnvelope("user", raw, records[0]["meta"])).author == "peer_agent"
 
 
+def test_hydration_preserves_compact_workspace_and_checks_private_marker(tmp_path):
+    from aitopsy.config import config_from_mapping
+    from aitopsy.transcripts import export_transcripts
+
+    home, mirror = tmp_path / "home", tmp_path / "mirror"
+    for name in ("public", "local"):
+        workspace = tmp_path / f"{name} project"
+        workspace.mkdir()
+        if name == "local":
+            (workspace / ".aitopsy-private").touch()
+        logs = home / ".gemini" / "antigravity" / "brain" / name / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        full = {"type": "USER_INPUT", "stepIndex": 1, "content": f"Inspect the {name} tree."}
+        compact = dict(full, content="Inspect", truncated_fields=["content"],
+                       metadata={"workspacePath": workspace.as_uri()})
+        _logs(logs, [compact], [full])
+
+    cfg = config_from_mapping({"transcripts": {"unknown_workspace": "hidden"}})
+    result = export_transcripts(cfg, mirror, roots=[home], machine="test-host")
+    assert result["conversations"] == {"open": 1, "hidden": 1}
+    assert list((mirror / "open").rglob("*public-project-*.md"))
+    assert list((mirror / "hidden").rglob("*local-project-*.md"))
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"workingDirectory": "file:///C%3A/Work/My%20Repo"}, "C:/Work/My Repo"),
+    ({"metadata": {"workspace_root": "/srv/example"}}, "/srv/example"),
+    ({"workspaceRoot": "relative/repo"}, None),
+    ({"metadata": {"workspacePath": "file://host/repo"}}, None),
+    ({"workspacePath": "file:///%2Fhost/repo"}, None),
+    ({"workspacePath": "file:///srv/repo%0Aextra"}, None),
+    ({"metadata": {"cwd": "/srv"}, "truncated_fields": ["metadata.cwd"]}, None),
+    ({"workspacePath": "/srv", "truncatedFields": ["workspacePath"]}, None),
+    ({"content": {"workspaceRoot": "/srv/example"}}, None),
+])
+def test_only_complete_local_transport_paths_bind_workspaces(tmp_path, fields, expected):
+    rows = [{"type": "USER_INPUT", "text": "Verify this.", **fields}]
+    record, = read_transcript_files(*_logs(tmp_path, rows, []))
+    assert record["meta"].get("cwd") == expected
+
+
+def test_hydration_recovers_model_without_hiding_conflicting_local_model(tmp_path):
+    from aitopsy.config import config_from_mapping
+    from aitopsy.transcripts import export_transcripts
+
+    home = tmp_path / "home"
+    for i, model in enumerate(("hosted-test", "local-test")):
+        logs = home / ".gemini" / "antigravity" / "brain" / str(i) / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        row = {"type": "PLANNER_RESPONSE", "stepIndex": 1, "content": f"Reply number {i}.",
+               "cwd": "/srv/project"}
+        full = dict(row, model="hosted-test") if i else row
+        compact = dict(row, model=model, content="Reply", truncated_fields=["content"])
+        _logs(logs, [compact], [full])
+
+    cfg = config_from_mapping({"transcripts": {"local_models": ["local-*"]}})
+    result = export_transcripts(cfg, tmp_path / "out", roots=[home], machine="test-host")
+    assert result["conversations"] == {"open": 1, "hidden": 1}
+    assert result["hidden"] == {"local_model": 1}
+
+
 @pytest.mark.parametrize(
     "wrapper",
     [

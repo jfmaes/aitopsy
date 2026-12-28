@@ -1093,6 +1093,7 @@ def test_transcripts_config_validation_and_defaults() -> None:
     default_cfg = config_from_mapping({})
     assert default_cfg.transcripts.isolated == "skip"
     assert default_cfg.transcripts.unknown_workspace is None
+    assert default_cfg.transcripts.unknown_model is None
     assert default_cfg.transcripts.tool_paths is None
     assert default_cfg.transcripts.detail == "prose"
     assert default_cfg.transcripts.local_models == []
@@ -1101,6 +1102,7 @@ def test_transcripts_config_validation_and_defaults() -> None:
     for bad in (
         {"isolated": "bogus"},
         {"unknown_workspace": "bogus"},
+        {"unknown_model": "skip"},
         {"tool_paths": "bogus"},
         {"detail": "verbose"},
         {"local_models": "deepseek*"},
@@ -1339,6 +1341,8 @@ def test_granular_isolation_monotonic_propagation_and_cli_overrides(
         "UTC",
         "--machine",
         "box",
+        "--unknown-model",
+        "open",
         "--unknown-workspace",
         "skip",
         "--tool-paths",
@@ -1351,6 +1355,7 @@ def test_granular_isolation_monotonic_propagation_and_cli_overrides(
     data2 = payload2["data"]
     assert data2["detail"] == "prose"
     assert data2["unknown_workspace"] == "skip" and data2["tool_paths"] == "skip"
+    assert data2["unknown_model"] == "open"
     assert data2["conversations"] == {"open": 0, "hidden": 0}, data2
     assert _all_text(tmp_path) == ""
 
@@ -1432,3 +1437,100 @@ def test_spread_does_not_overwrite_known_clean_workspace_with_unknown() -> None:
     )
     assert known_clean2.isolated == R_WORKSPACE
     assert restricted_sib.isolated == R_WORKSPACE
+
+
+def test_unknown_model_can_open_independently_and_reclassifies_cache(tmp_path: Path) -> None:
+    _opencode(tmp_path / "home", _ws(tmp_path, "alpha"), None)
+    cache = tmp_path / "cache"
+    settings = {"isolated": "hidden", "unknown_workspace": "open"}
+    first = _run(tmp_path, config_from_mapping({"transcripts": settings}), cache_dir=cache)
+    assert first["hidden"] == {"model_unknown": 1}
+    cfg = config_from_mapping({"transcripts": {**settings, "unknown_model": "open"}})
+    second = _run(tmp_path, cfg, cache_dir=cache)
+    assert second["conversations"] == {"open": 1, "hidden": 0}
+    assert MARK in _open_text(tmp_path)
+    third = _run(tmp_path, cfg, cache_dir=cache, unknown_model="hidden")
+    assert third["hidden"] == {"model_unknown": 1}
+    assert MARK not in _open_text(tmp_path)
+
+
+@pytest.mark.parametrize("reason", ["marker", "local_model", "private_source", "hide_list",
+                                    "isolated"])
+def test_opening_unknowns_respects_explicit_rules(tmp_path: Path, reason: str) -> None:
+    cwd = _ws(tmp_path, TERM if reason == "isolated" else "alpha")
+    if reason == "marker":
+        (cwd / ".aitopsy-private").touch()
+    _opencode(tmp_path / "home", cwd, "example/local-9" if reason == "local_model" else None)
+    cfg = config_from_mapping({
+        "privacy": {"restricted_terms": [TERM]},
+        "transcripts": {
+            "isolated": "hidden", "unknown_workspace": "open", "unknown_model": "open",
+            "local_models": ["local-*"], "hide": ["*/alpha"] if reason == "hide_list" else [],
+            "private_sources": ["opencode"] if reason == "private_source" else [],
+        },
+    })
+    result = _run(tmp_path, cfg)
+    assert result["hidden"] == {reason: 1}
+    assert MARK not in _open_text(tmp_path)
+
+
+@pytest.mark.parametrize(("model", "why"), [
+    ("hosted", {}), (None, {"model_unknown": 1}), ("local-x", {"local_model": 1}),
+])
+def test_brain_artifact_is_not_an_extra_reply(
+    tmp_path: Path, model: str | None, why: dict[str, int],
+) -> None:
+    case = tmp_path / "home" / ".gemini" / "antigravity" / "brain" / "example"
+    (case / "logs").mkdir(parents=True)
+    (case / "logs" / "transcript.jsonl").write_text("\n".join(map(json.dumps, [
+        {"type": "USER_INPUT", "cwd": str(tmp_path / "example"), "text": "Check example."},
+        {"type": "PLANNER_RESPONSE", "model": model, "content": "Ready."},
+    ])) + "\n", encoding="utf-8")
+    (case / "task.md").write_text("# Task\nPlan a review", encoding="utf-8")
+    cfg = config_from_mapping({"transcripts": {"isolated": "hidden", "local_models": ["local-*"]}})
+    result = _run(tmp_path, cfg, sources=("antigravity",))
+    assert result["complete"] and result["hidden"] == why
+    assert result["conversations"]["open"] == (0 if why else 1)
+
+
+def test_missing_workspace_cannot_mask_project_or_tool_restrictions() -> None:
+    from types import SimpleNamespace
+
+    from aitopsy.discovery.roots import PathFilter
+    from aitopsy.domain.evidence import AuthorKind
+    from aitopsy.policy.restricted import RestrictedMatcher
+
+    matcher = RestrictedMatcher.with_terms([TERM])
+    paths = PathFilter(exclude=("/work/quarantine",))
+    event = SimpleNamespace(author=AuthorKind.TOOL_CALL, blocks=[], text="pwd")
+    conv = SimpleNamespace(label=SimpleNamespace(project_id=None), events=[event])
+    assert transcripts.isolation_reason(conv, [], matcher, paths) == transcripts.R_UNKNOWN
+    event.text = "cat /work/quarantine/report.md"
+    assert transcripts.isolation_reason(conv, [], matcher, paths) == transcripts.R_TOOLS
+    conv.label.project_id = f"{TERM}-1a2b3c4d"
+    assert transcripts.isolation_reason(conv, [], matcher, paths) == transcripts.R_KEY
+
+
+def test_strict_missing_workspace_is_local_and_never_stops_real_restrictions() -> None:
+    from aitopsy.transcripts import (
+        R_UNKNOWN,
+        R_WORKSPACE,
+        HideRules,
+        IsolationPolicy,
+        _Conv,
+        _spread,
+        place,
+    )
+
+    policy = IsolationPolicy(isolated="hidden", unknown_workspace="skip", tool_paths="open")
+    members = [
+        _Conv(None, ws, [], [("codex", str(i))], [], False, False, reason,
+              None, None, frozenset(), conv_id=str(i))
+        for i, (ws, reason) in enumerate([(["/restricted"], R_WORKSPACE), ([], R_UNKNOWN),
+                                          (["/clean"], None)])
+    ]
+    _spread(members, links=[(("codex", "0"), ("codex", "1"))],
+            copy_links=[(("codex", "1"), ("codex", "2"))], policy=policy)
+    assert [place(item, HideRules(), policy) for item in members] == [
+        ("hidden", "isolated"), (None, R_UNKNOWN), ("hidden", "isolated"),
+    ]

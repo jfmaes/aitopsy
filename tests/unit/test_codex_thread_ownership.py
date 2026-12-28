@@ -148,6 +148,7 @@ def test_rollouts_win_on_a_fresh_board_whatever_becomes_of_them(env: Env, stores
 
 
 @pytest.mark.parametrize("body", [
+    "",  # an empty placeholder still owns the thread named in its filename
     "{not json\n",  # unreadable: only the file name names the thread
     json.dumps({"timestamp": "2026-01-02T10:00:00Z", "type": "session_meta",
                 "payload": {"id": T, "cwd": "/work/alpha"}}) + "\n",  # listed, and empty

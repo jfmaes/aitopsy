@@ -2643,6 +2643,35 @@ def _strict_sql_int(value: Any, *, allow_none: bool = False) -> int | None:
     raise ValueError(f"corrupt integer column value: {value!r}")
 
 
+_VerifiedMachines = tuple[list[tuple[str, sqlite3.Connection, bool]], list[str]]
+
+
+def query_event_probes(
+    root: Path,
+    probes: Sequence[dict[str, Any]],
+    *,
+    expected_lane: str,
+    machine_dirs: dict[str, Path] | None,
+    deadline: float | None,
+) -> list[dict[str, Any]]:
+    """Run independent evidence probes against one request's verified machine handles."""
+    if not probes:
+        return []
+    machines = _iter_machine_dbs(
+        root, None, expected_lane=expected_lane, machine_dirs=machine_dirs, deadline=deadline
+    )
+    try:
+        return [
+            query_telemetry_events(
+                root, **probe, expected_lane=expected_lane, deadline=deadline, _verified=machines
+            )
+            for probe in probes
+        ]
+    finally:
+        for _mach, conn, _fts in machines[0]:
+            conn.close()
+
+
 def query_telemetry_events(
     root: Path,
     *,
@@ -2670,6 +2699,7 @@ def query_telemetry_events(
     expected_lane: str = "open",
     machine_dirs: dict[str, Path] | None = None,
     deadline: float | None = None,
+    _verified: _VerifiedMachines | None = None,
 ) -> dict[str, Any]:
     """Query event-level telemetry across all verified machine databases under ``root``."""
     d_from = validate_day_arg(date_from, "date_from")
@@ -2683,9 +2713,13 @@ def query_telemetry_events(
     fts_expr = fts_phrase_query(query) if (query is not None and query.strip()) else None
     raw_terms = [t.lower() for t in (query or "").split() if t] if fts_expr else []
 
-    opened, skipped = _iter_machine_dbs(
-        root, machine, expected_lane=expected_lane, machine_dirs=machine_dirs, deadline=deadline
-    )
+    if _verified is None:
+        opened, skipped = _iter_machine_dbs(
+            root, machine, expected_lane=expected_lane, machine_dirs=machine_dirs, deadline=deadline
+        )
+    else:
+        opened, initial_skips = _verified
+        skipped = initial_skips.copy()
     all_hits: list[dict[str, Any]] = []
     queried_machines: list[str] = []
     total_matching = 0
@@ -2835,8 +2869,9 @@ def query_telemetry_events(
             total_matching += m_count
             all_hits.extend(m_hits)
     finally:
-        for _m, conn, _f in opened:
-            conn.close()
+        if _verified is None:
+            for _m, conn, _f in opened:
+                conn.close()
 
     # Exact parity with SQLite ``ORDER BY COALESCE(ts_utc, '') DESC, conv_id ASC, turn_index DESC``
     all_hits.sort(key=lambda x: (x["machine"], x["conv_id"], -int(x["turn_index"])))

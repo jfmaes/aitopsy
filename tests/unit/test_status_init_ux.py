@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ import pytest
 from aitopsy import cli
 from aitopsy.config import config_from_mapping
 from aitopsy.transcripts import export_transcripts
+from aitopsy.transcripts_cache import cache_file
 
 
 def _run_cli(*argv: str) -> tuple[int, str, str]:
@@ -182,6 +185,8 @@ def test_status_fast_default_scan_optin_symlink_and_open_warning(
     if not sys.platform.startswith("win"):
         assert data["config_symlink_target"] == str(cfg_path)
     assert data["mirror"]["open"][0]["conversations"] == 1
+    assert data["last_exports"][0]["complete"] is True  # legacy, non-incremental signature
+    assert data["privacy"]["unknown_model"] == "inherit"
     assert any("transcripts.isolated='open'" in w for w in data["warnings"])
     assert data["privacy"]["unknown_workspace"] == "hidden"
 
@@ -208,3 +213,87 @@ def test_status_fast_default_scan_optin_symlink_and_open_warning(
     assert "PRIVACY WARNING" in human_out
     assert "{'machine':" not in human_out
     assert "pass --scan" in human_out
+
+
+def test_status_reads_cached_reasons_and_shows_when_open_publication_freezes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, mirror, cache = tmp_path / "home", tmp_path / "out", tmp_path / "cache"
+    monkeypatch.setenv("AITOPSY_CACHE_DIR", str(cache))
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('[transcripts]\nisolated="hidden"\nunknown_model="open"\n', encoding="utf-8")
+    common = ("--config", str(cfg), "--state-dir", str(tmp_path / "state"), "--out",
+              str(mirror), "--json")
+    ws = tmp_path / "private-workspace"
+    ws.mkdir()
+    (ws / ".aitopsy-private").touch()
+    _make_claude_chat(home, cwd=ws, text="hidden-canary", conv_id="synthetic-chat")
+    _make_claude_chat(home, cwd=tmp_path, text="public discussion", conv_id="other-chat")
+
+    def export() -> None:
+        code, out, _ = _run_cli(
+            "transcripts", "--root", str(home), "--machine", "box", "--tz", "UTC", *common,
+        )
+        assert code == 0, out
+
+    def status() -> dict:
+        code, out, _ = _run_cli("status", *common)
+        assert code == 0, out
+        assert all(s not in out for s in ("hidden-canary", "private-workspace", "synthetic-chat"))
+        return json.loads(out)["data"]
+
+    export()
+    db = cache_file(cache, mirror, "box")
+    before = db.stat().st_mtime_ns
+    data = status()
+    assert db.stat().st_mtime_ns == before
+    assert data["privacy"]["unknown_model"] == "open"
+    assert any("unknown_model='open'" in w for w in data["warnings"])
+    assert data["last_exports"] == [{
+        "machine": "box", "complete": True, "open_frozen": False, "detail": "prose",
+        "zone": "UTC", "stores_by_harness": {"claude_code": 1}, "unreadable": 0,
+        "conversations": {"open": 1, "hidden": 1}, "hidden": {"marker": 1}, "not_written": {},
+    }]
+    # A previous-version cache kept only the fast signature. An interrupted export
+    # invalidates that signature, so the previous success must no longer be shown.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("DELETE FROM meta WHERE key = 'export_status'")
+        conn.commit()
+        assert status()["last_exports"] == data["last_exports"]
+        conn.execute("UPDATE meta SET value = '0' WHERE key = 'valid'")
+        conn.commit()
+        assert status()["last_exports"] == []
+    broken = home / ".codex" / "sessions" / "rollout-example.jsonl"
+    broken.parent.mkdir(parents=True)
+    broken.write_text('{"type":"session_meta","payload":{"id":"example"}}\n{bad}\n')
+    export()
+    frozen = status()
+    latest, = frozen["last_exports"]
+    assert latest["complete"] is False and latest["open_frozen"] is True
+    assert latest["unreadable"] == 1
+    assert latest["conversations"] == {"open": 1, "hidden": 1}
+    human = _run_cli("status", *common[:-1])[1]
+    assert "open candidates=1" in human and "marker=1" in human
+    assert any("OPEN FROZEN" in w for w in frozen["warnings"])
+    broken.unlink()
+    export()
+    assert status()["last_exports"] == data["last_exports"]
+
+
+def test_status_reports_first_frozen_export_with_no_published_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, mirror = tmp_path / "home", tmp_path / "mirror"
+    monkeypatch.setenv("AITOPSY_CACHE_DIR", str(tmp_path / "cache"))
+    broken = home / ".codex" / "sessions" / "rollout-example.jsonl"
+    broken.parent.mkdir(parents=True)
+    broken.write_text('{"type":"session_meta","payload":{"id":"example"}}\n{bad}\n')
+    common = ("--state-dir", str(tmp_path / "state"), "--out", str(mirror), "--json")
+    code, out, _ = _run_cli("transcripts", "--root", str(home), "--machine", "box", *common)
+    assert code == 0 and json.loads(out)["data"]["open_frozen"] is True
+    code, out, _ = _run_cli("status", *common)
+    assert code == 0
+    data = json.loads(out)["data"]
+    assert not data["mirror"]["open"] and not data["mirror"]["hidden"]
+    latest, = data["last_exports"]
+    assert latest["machine"] == "box" and latest["open_frozen"] is True

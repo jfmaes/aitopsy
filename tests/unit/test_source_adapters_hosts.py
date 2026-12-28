@@ -7,11 +7,16 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from aitopsy.config import config_from_mapping
 from aitopsy.domain.evidence import AuthorKind
+from aitopsy.sources._util import MAX_JSONL_LINE_BYTES
 from aitopsy.sources.claude_code import ClaudeCodeAdapter
 from aitopsy.sources.codex import CodexAdapter
 from aitopsy.sources.opencode import OpenCodeAdapter
 from aitopsy.sources.t3_code import T3CodeAdapter
+from aitopsy.transcripts import export_transcripts
 
 
 def _snap(adapter: Any, path: Path, tmp: Path, kind: str | None = None):
@@ -109,6 +114,36 @@ def _item(iid: str, tid: str, ordinal: int, payload: dict) -> tuple:
             "completed", "2026-01-01", _j(payload))
 
 
+def test_t3_thread_workspace_fallback_is_trusted_but_message_paths_are_not(tmp_path: Path) -> None:
+    ddl = [
+        "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, "
+        "workspace_root TEXT, worktree_path TEXT, project_id TEXT)",
+        *T3_DDL[1:],
+    ]
+    threads = [
+        ("direct", "Build", "/srv/project", None, None),
+        ("tree", "Build", "/srv/project", "/srv/checkout", None),
+        ("linked", "Build", "/srv/stale", None, "p1"),
+        ("none", "Build", "relative/path", None, None),
+    ]
+    rows = {
+        "orchestration_v2_projection_threads": threads,
+        "projection_projects": [("p1", "/srv/linked")],
+        "orchestration_v2_projection_turn_items": [
+            _item(f"i-{tid}", tid, 0, {"type": "user_message", "text": "cwd: /srv/other"})
+            for tid, *_ in threads
+        ],
+    }
+    db = _db(tmp_path / "statev2.sqlite", ddl, rows)
+    adapter = T3CodeAdapter()
+    _, snap, chats = _snap(adapter, db, tmp_path, kind="sqlite")
+    expected = {"direct": "/srv/project", "tree": "/srv/checkout",
+                "linked": "/srv/linked", "none": None}
+    for tid, root in expected.items():
+        record, = adapter.read_chat(snap, chats[tid])
+        assert chats[tid].project_hint == record["meta"].get("cwd") == root
+
+
 def test_t3_turn_items_events_and_typed_links(tmp_path: Path) -> None:
     items = [
         _item("i1", "th", 0, {"type": "user_message", "text": "fix the build"}),
@@ -146,6 +181,53 @@ def test_t3_turn_items_events_and_typed_links(tmp_path: Path) -> None:
     kinds = {(e["src_native_id"], e["dst_native_id"], e["kind"]) for e in adapter.links(snap)}
     assert {("th", "prov-sess", "wrapper"), ("th", "native-uuid", "wrapper"),
             ("kid", "th", "derived_from")} <= kinds
+
+
+@pytest.mark.parametrize("other", ["empty", "partial", "malformed", "oversized"])
+def test_codex_only_zero_byte_rollouts_are_safe_empty_chats(tmp_path: Path, other: str) -> None:
+    root = tmp_path / "home"
+    sessions = root / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    header = _j({"type": "session_meta", "payload": {"cwd": "/srv/demo"}}) + "\n"
+    ask = _j({"type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": "Check the parser."}}) + "\n"
+    (sessions / "rollout-a.jsonl").touch()
+    (sessions / "rollout-b.jsonl").write_text(header + ask, encoding="utf-8")
+    extra = sessions / "rollout-c.jsonl"
+    if other == "oversized":
+        with extra.open("wb") as stream:
+            stream.write(header.encode() + b'{"type":"event_msg","payload":{"message":"')
+            stream.write(b"x" * MAX_JSONL_LINE_BYTES)
+            stream.write(b'"}}\n')
+    else:
+        extra.write_text({"empty": "", "partial": '{"type":', "malformed": "{bad\n"}[other],
+                         encoding="utf-8")
+    result = export_transcripts(config_from_mapping({}), tmp_path / "out", roots=[root],
+                                sources=("codex",), machine="test-host")
+    if other == "empty":
+        assert result["complete"] and not result["open_frozen"]
+        assert result["conversations"]["open"] == 1 and not result["unreadable"]
+        _, _, chats = _snap(CodexAdapter(), sessions, tmp_path)
+        assert set(chats) == {"rollout-a", "rollout-b", "rollout-c"}
+    else:
+        assert not result["complete"] and result["open_frozen"] and result["unreadable"]
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_codex_empty_rollout_never_shadows_a_real_copy(tmp_path: Path, cached: bool) -> None:
+    root = tmp_path / "home"
+    sessions = root / ".codex" / "sessions"
+    sessions.mkdir(parents=True)
+    sid = "00000000-0000-4000-8000-000000000001"
+    (sessions / f"rollout-a-{sid}.jsonl").touch()
+    header = _j({"type": "session_meta", "payload": {"id": sid, "cwd": "/srv/demo"}})
+    ask = _j({"type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": "Check the parser."}})
+    (sessions / f"rollout-b-{sid}.jsonl").write_text(f"{header}\n{ask}\n", encoding="utf-8")
+    result = export_transcripts(config_from_mapping({}), tmp_path / "out", roots=[root],
+                                sources=("codex",), machine="test-host",
+                                cache_dir=tmp_path / "cache" if cached else None)
+    assert result["complete"] and result["conversations"]["open"] == 1
 
 
 def test_codex_attached_parent_spawn_edges_and_rollout_fork(tmp_path: Path) -> None:

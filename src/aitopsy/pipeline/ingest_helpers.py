@@ -6,6 +6,7 @@ import inspect
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from aitopsy.config import AitopsyConfig
@@ -16,13 +17,14 @@ from aitopsy.evidence.backstop import BackstopTracker
 from aitopsy.evidence.compaction import TOOL_ID_KEYS
 from aitopsy.evidence.lineage_links import is_untrusted_store
 from aitopsy.evidence.normalize import NormalizedBatch
-from aitopsy.evidence.provenance import project_key_for_path
+from aitopsy.evidence.provenance import metadata_workspaces, project_key_for_path
 from aitopsy.evidence.status import typed_status
 from aitopsy.pipeline import incremental as inc
 from aitopsy.pipeline import native_copies
 from aitopsy.pipeline import persist as ppers
 from aitopsy.policy.pii import sanitize
 from aitopsy.sources import plugin_policy
+from aitopsy.sources._util import local_workspace_path
 
 _SESSION_KEYS = ("provider_session_id", "providerSessionId")
 # Record schemas decoded without a message schema (a protobuf wire walk): their role is a
@@ -116,9 +118,13 @@ def raw_conversation(
     binding = plugin_policy.binding_for(adapter_id, config)
     if binding.is_plugin:
         links = ()
+    native = not binding.is_plugin and not is_untrusted_store(adapter_id)
+    hint = local_workspace_path(ref.project_hint) if native else None
     turns: list[RawTurn] = []
     session: str | None = None
     cwd: str | None = None
+    workspace: str | None = None
+    extra_paths: dict[str, None] = {}
     models: Counter[str] = Counter()
     for rec in records:
         text = str(rec.get("text") or "")
@@ -127,13 +133,21 @@ def raw_conversation(
             meta = plugin_policy.strip_assertions(meta)
         if isinstance(meta.get("model"), str) and meta["model"].strip():
             models[meta["model"].strip()[:120]] += 1
-        if meta.get("unparseable") or not text.strip():
+        if meta.get("unparseable"):
+            continue
+        if native and not meta.get("untrusted_export"):
+            if not cwd and meta.get("cwd"):
+                cwd = next(metadata_workspaces({"cwd": meta["cwd"]}), None)
+            if not cwd and not workspace:
+                workspace = next(metadata_workspaces(meta), None)
+            if not text.strip():
+                extra_paths.update(dict.fromkeys(metadata_workspaces(meta)))
+        if not text.strip():
             continue
         session = session or next((str(meta[k]) for k in _SESSION_KEYS if meta.get(k)), None)
         transport = _transport_for(adapter_id, rec, meta)
-        if isinstance(meta.get("cwd"), str) and meta["cwd"]:
+        if native and isinstance(meta.get("cwd"), str) and meta["cwd"]:
             transport["cwd"] = meta["cwd"]
-            cwd = cwd or meta["cwd"]
         msg_id = str(meta["uuid"]) if meta.get("uuid") else None
         hosts, secrets = config.privacy.parameterize_hosts, config.privacy.parameterize_secrets
         extra = {**ppers.turn_meta_of(meta, hosts=hosts, secrets=secrets),
@@ -152,6 +166,17 @@ def raw_conversation(
             kind=raw_kind_of(rec),
         ))
     model = models.most_common(1)[0][0] if models else None
+    # A titleless index row isn't a conversation. Its workspace belongs to the
+    # index binder alone and must never be lent to an independent prompt log.
+    cwd = (cwd or workspace or hint) if turns else None
+    # Keep path-only records and a secondary absolute hint available to isolation checks
+    # and raw_digest, without fabricating a message for either.
+    if hint and hint != cwd:
+        extra_paths[hint] = None
+    if turns and extra_paths:
+        turns[0] = replace(turns[0], transport={
+            **turns[0].transport, "extra_workspaces": tuple(extra_paths),
+        })
     project = (
         None if binding.is_plugin else _project_hint(adapter_id, ref.project_hint, cwd is not None)
     )

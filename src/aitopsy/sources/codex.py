@@ -1,7 +1,7 @@
 """OpenAI Codex CLI: rollout JSONL sessions, ``history.jsonl``, the ``state_*.sqlite`` index
 and the ``thread_history_*.sqlite`` item store.
 
-Rollouts (``~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl``) come in two
+Rollouts (``rollout-<ts>-<uuid>.jsonl``, also archived as ``.jsonl.zst``) come in two
 envelopes: current ``{"timestamp", "type", "payload"}`` lines (``session_meta``,
 ``response_item``, ``event_msg``, ``turn_context``, ``compacted``) and the legacy
 form where response items sit directly on each line after a ``{id, timestamp,
@@ -41,6 +41,8 @@ from typing import Any
 
 from aitopsy.domain.evidence import AuthorKind, MessageKind
 from aitopsy.domain.source import NativeChatRef, Snapshot, SnapshotMethod, SourceDescriptor
+from aitopsy.errors import MissingDependencyError
+from aitopsy.snapshot.jsonl_freeze import DEFAULT_MAX_FILES
 from aitopsy.snapshot.sqlite_backup import column_names, table_names
 from aitopsy.sources import _visibility as vis
 from aitopsy.sources import codex_history as history
@@ -56,7 +58,9 @@ from aitopsy.sources._util import (
     reasoning_content,
     sample_jsonl_keys,
     usage_tokens,
+    validate_zstd,
     visible_tool_output,
+    zstd_decoder,
 )
 
 _UUID_TAIL = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", re.I)
@@ -80,7 +84,7 @@ PENDING_CAP = 64
 
 def _native_id_for(rel: str, first: Any = None) -> str:
     """Session id from the file name's UUID tail, else the header line's ``id``."""
-    stem = PurePosixPath(rel).stem
+    stem = PurePosixPath(rel.removesuffix(".zst")).stem
     match = _UUID_TAIL.search(stem)
     if match:
         return match.group(1).lower()
@@ -178,14 +182,18 @@ class CodexAdapter(BaseAdapter):
         surface="cli",
         store_globs=(
             "~/.codex/sessions/**/rollout-*.jsonl",
+            "~/.codex/sessions/**/rollout-*.jsonl.zst",
+            "~/.codex/archived_sessions/**/rollout-*.jsonl",
+            "~/.codex/archived_sessions/**/rollout-*.jsonl.zst",
             "~/.codex/history.jsonl",
             "~/.codex/state_*.sqlite",
             "~/.codex/thread_history_*.sqlite",
         ),
         supported_schema_versions=(
             "rollout-v2", "rollout-legacy", "state-threads", history.SCHEMA),
+        optional_extra="zstd",
     )
-    freeze_patterns = ("rollout-*.jsonl",)
+    freeze_patterns = ("rollout-*.jsonl", "rollout-*.jsonl.zst")
     member_kinds = frozenset({"dir"})  # a rollout directory: one session per file
 
     def __init__(self) -> None:
@@ -217,10 +225,24 @@ class CodexAdapter(BaseAdapter):
         return None, False
 
     def file_schema(self, path: Path) -> tuple[str | None, bool, tuple[str, ...]]:
-        sample = path if path.is_file() else next(self._matching_files(path, limit=1), None)
+        # A newly created rollout may have no header yet. Only skip zero-byte
+        # placeholders: a non-empty, unrecognized first member still blocks the store.
+        files = self._matching_files(path, limit=DEFAULT_MAX_FILES)
+        sample = path if path.is_file() else next(
+            (p for p in files if p.suffix == ".zst" or p.stat().st_size), None
+        )
         if sample is None:
-            return None, False, ("no rollout-*.jsonl files",)
-        keys = sample_jsonl_keys(sample)
+            return None, False, ("no rollout-*.jsonl or rollout-*.jsonl.zst files",)
+        try:
+            keys = sample_jsonl_keys(sample)
+            # A plain first file must not let a mixed store reuse a warm cache
+            # after its decoder disappeared. Inspect only the remaining names.
+            if sample != path and sample.suffix != ".zst" and any(
+                p.suffix == ".zst" for p in files
+            ):
+                zstd_decoder()
+        except (MissingDependencyError, ValueError) as exc:
+            return None, False, (str(exc),)
         if {"type", "payload"} <= keys:
             return "rollout-v2", True, ()
         if {"session_id", "text"} <= keys:
@@ -277,13 +299,25 @@ class CodexAdapter(BaseAdapter):
                     unreadable.append(f"{rel}#L{line_no}")
             refs = [self.ref(snapshot, key, rel) for key in sessions]
             return refs, unreadable
+        empty: list[NativeChatRef] = []
+        tails = snapshot.watermark.get("partial_tail_bytes")
         for rel, path in self.files(snapshot):
+            # A duplicate native ID may be shadowed by a plain rollout and never
+            # reach read_chat. Every admitted archive still has to be intact.
+            if rel.endswith(".jsonl.zst"):
+                validate_zstd(path)
             first = next((obj for *_pos, obj in iter_jsonl(path) if obj is not None), None)
-            if first is None:
+            # Keep empty rollout IDs in the manifest for ownership and coverage.
+            # A zero-length frozen file can also be a clipped first row: only
+            # classify it as empty if the snapshot confirms no partial tails.
+            if first is None and (path.stat().st_size or tails != 0):
                 unreadable.append(rel)
                 continue
-            refs.append(self.ref(snapshot, _native_id_for(rel, first), rel))
-        return refs, unreadable
+            target = empty if first is None else refs
+            target.append(self.ref(snapshot, _native_id_for(rel, first), rel))
+        # Manifest dedup keeps the first file for an ID. A placeholder must
+        # never shadow a populated rollout with the same thread ID.
+        return refs + empty, unreadable
 
     def _list_history_threads(self, snapshot: Snapshot) -> list[NativeChatRef]:
         conn = self.connect(snapshot)
@@ -341,9 +375,13 @@ class CodexAdapter(BaseAdapter):
         reused: set[str] = set()  # ids claimed by several calls: their outputs stay unjoined
         pending: list[dict[str, Any]] = []  # [model record awaiting usage, *later records]
         seen_token_totals: set[tuple[tuple[str, int], ...]] = set()
+        compressed = rel.endswith(".jsonl.zst")
         for line_no, start, end, raw, obj in iter_jsonl(path):
             locator = f"{rel}#L{line_no}"
-            pos = {"raw": raw, "byte_start": start, "byte_end": end, "locator": locator}
+            # A compressed frame has no physical byte range for an individual JSONL row.
+            pos = {"raw": raw, "locator": locator}
+            if not compressed:
+                pos.update(byte_start=start, byte_end=end)
             model = False  # an assistant/tool-call record with text (receives usage)
             if not isinstance(obj, dict):
                 rec = make_record(

@@ -115,23 +115,70 @@ def _has_custom_rules(path: Path, *, kind: str) -> bool:
     return active != _STARTER_HIDE_LINES
 
 
-def _read_last_sig_summary(mirror_dir: Path) -> list[dict[str, Any]]:
-    """Read cached `.transcripts-sig.*.json` metadata without touching live stores."""
+def _export_summary(machine: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Expose counts and known reason codes, never store paths, chat IDs or excerpts."""
+    from aitopsy import transcripts as tr
+
+    def counts(field: str, codes: tuple[str, ...]) -> dict[str, int]:
+        data = result.get(field)
+        if not isinstance(data, dict):
+            return {}
+        return {k: v for k in sorted(codes) if (v := _safe_int(data.get(k))) > 0}
+
+    return {
+        "machine": machine,
+        "detail": result.get("detail") if result.get("detail") in tr.DETAIL_MODES else None,
+        "zone": result.get("time_zone") if isinstance(result.get("time_zone"), str) else None,
+        "stores_by_harness": counts("stores_by_harness", tr.SOURCES),
+        "complete": result.get("complete") if isinstance(result.get("complete"), bool) else None,
+        "open_frozen": result.get("open_frozen") is True,
+        "unreadable": _safe_int(result.get("unreadable")),
+        "conversations": counts("conversations", (tr.OPEN, tr.HIDDEN)),
+        "hidden": counts("hidden", (
+            tr.H_MODEL, tr.H_NO_MODEL, tr.H_MARKER, tr.H_LIST, tr.H_ISOLATED,
+            tr.H_MASK, tr.H_UNKNOWN, tr.H_TOOLS, tr.H_SOURCE,
+        )),
+        "not_written": counts("not_written", (
+            tr.R_UNKNOWN, tr.R_PATH, tr.R_KEY, tr.R_WORKSPACE, tr.R_TOOLS, tr.R_FOLDER,
+        )),
+    }
+
+
+def _read_last_sig_summary(
+    mirror_dir: Path, cache_dir: Path, machines: set[str],
+) -> list[dict[str, Any]]:
+    """Read incremental caches and legacy mirror signatures without scanning live stores."""
     if not mirror_dir.is_dir():
         return []
-    entries: list[dict[str, Any]] = []
+    from aitopsy.transcripts_cache import cache_file, read_export_status
+
+    entries: dict[str, dict[str, Any]] = {}
+    # A first frozen run can leave only the machine's persistent run lock.
+    with contextlib.suppress(OSError):
+        machines.update(p.name.removeprefix(".transcripts.").removesuffix(".lock")
+                        for p in mirror_dir.glob(".transcripts.*.lock") if not p.is_symlink())
+    for machine in machines:
+        result = read_export_status(cache_file(cache_dir, mirror_dir, machine))
+        if result is not None:
+            entries[machine] = _export_summary(machine, result)
     try:
         candidates = sorted(mirror_dir.glob(".transcripts-sig.*.json"))
     except OSError:
-        return []
+        candidates = []
     for sp in candidates:
         if sp.is_symlink() or not sp.is_file():
             continue
-        with contextlib.suppress(OSError, ValueError):
+        with contextlib.suppress(OSError, ValueError, TypeError):
             if sp.stat().st_size > 2_097_152:
                 continue
             raw = json.loads(sp.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
+                continue
+            machine = sp.name.removeprefix(".transcripts-sig.").removesuffix(".json")
+            if machine in entries:
+                continue
+            if isinstance(raw.get("result"), dict):
+                entries[machine] = _export_summary(machine, raw["result"])
                 continue
             summ = raw.get("summary")
             stores_by_adapter: dict[str, int] = {}
@@ -139,15 +186,13 @@ def _read_last_sig_summary(mirror_dir: Path) -> list[dict[str, Any]]:
                 if isinstance(st, dict) and isinstance(st.get("adapter_id"), str):
                     aid = st["adapter_id"]
                     stores_by_adapter[aid] = stores_by_adapter.get(aid, 0) + 1
-            fallback_mach = sp.name.removeprefix(".transcripts-sig.").removesuffix(".json")
-            entries.append({
-                "machine": raw.get("machine") or fallback_mach,
+            entries[machine] = _export_summary(machine, {
                 "detail": raw.get("detail"),
-                "zone": raw.get("zone"),
-                "stores_by_harness": dict(sorted(stores_by_adapter.items())),
+                "time_zone": raw.get("zone"),
+                "stores_by_harness": stores_by_adapter,
                 "complete": bool(summ.get("complete")) if isinstance(summ, dict) else None,
             })
-    return entries
+    return [entries[k] for k in sorted(entries)]
 
 
 def _config_origin(args: Any, ctx: Any) -> dict[str, Any]:
@@ -339,7 +384,9 @@ def run_status(args: Any, ctx: Any) -> dict[str, Any]:
     harnesses = _discover_harness_summary(ctx, root_paths) if do_scan else []
     open_lanes = _mirror_lane_stats(mirror_dir / "open")
     hidden_lanes = _mirror_lane_stats(mirror_dir / "hidden")
-    last_exports = _read_last_sig_summary(mirror_dir)
+    last_exports = _read_last_sig_summary(
+        mirror_dir, ctx.paths.cache_dir, {row["machine"] for row in open_lanes + hidden_lanes},
+    )
 
     home = Path.home()
     skill_paths = {
@@ -360,6 +407,7 @@ def run_status(args: Any, ctx: Any) -> dict[str, Any]:
         for name, val in (
             ("isolated", eff_isolated),
             ("unknown_workspace", eff_unknown),
+            ("unknown_model", tc.unknown_model),
             ("tool_paths", eff_tool_paths),
         )
         if val == "open"
@@ -367,9 +415,15 @@ def run_status(args: Any, ctx: Any) -> dict[str, Any]:
     if open_iso:
         joined = ", ".join(f"transcripts.{k}='open'" for k in open_iso)
         warnings.append(
-            f"PRIVACY WARNING: {joined} routes restricted/excluded/unknown chats into open/. "
-            "Set to 'hidden' (or 'skip') before enabling MCP or running `aitopsy push --lane open`."
+            f"PRIVACY WARNING: {joined} allows these categories into open/. "
+            "Review these settings before enabling MCP or running `aitopsy push --lane open`."
         )
+    for export in last_exports:
+        if export["open_frozen"]:
+            warnings.append(
+                f"OPEN FROZEN: incomplete export on {export['machine']} "
+                f"({export['unreadable']} unreadable chats). No new open chats were published."
+            )
 
     from aitopsy.commands.hook_cmd import read_hook_sync_state
 
@@ -388,6 +442,7 @@ def run_status(args: Any, ctx: Any) -> dict[str, Any]:
             "allow_cloud_egress": ctx.config.privacy.allow_cloud_egress,
             "isolated": eff_isolated,
             "unknown_workspace": eff_unknown,
+            "unknown_model": tc.unknown_model or "inherit",
             "tool_paths": eff_tool_paths,
             "detail": tc.detail,
             "scrub_hidden": tc.scrub_hidden,

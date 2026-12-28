@@ -454,6 +454,7 @@ def _isolation_modes_open(cfg: AitopsyConfig) -> list[str]:
             tcfg.unknown_workspace if tcfg.unknown_workspace is not None else isolated
         ),
         "tool_paths": tcfg.tool_paths if tcfg.tool_paths is not None else isolated,
+        "unknown_model": tcfg.unknown_model,
     }
     return [name for name, mode in effective.items() if mode == "open"]
 
@@ -490,8 +491,8 @@ def push_lane(
         if open_modes:
             raise UsageError(
                 "refusing to push the open lane: [transcripts] "
-                f"{', '.join(open_modes)} = \"open\" puts conversations of isolated "
-                "workspaces into open/. Set them to \"hidden\" or \"skip\" and re-export, "
+                f"{', '.join(open_modes)} = \"open\" allows these categories into open/. "
+                "Set them to \"hidden\" and re-export, "
                 "or pass --allow-isolated-open to push anyway",
                 details={"open_isolation_modes": open_modes},
             )

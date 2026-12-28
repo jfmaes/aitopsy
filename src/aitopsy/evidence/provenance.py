@@ -15,23 +15,19 @@ from __future__ import annotations
 import hashlib
 import posixpath
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Protocol
 from urllib.parse import unquote
 
 from aitopsy.domain.policy import PrivacyLane
 from aitopsy.errors import PolicyBlockedError
-from aitopsy.evidence.lineage_links import is_unknown, is_untrusted_store
+from aitopsy.evidence.lineage_links import is_unknown, may_join
 from aitopsy.policy.taint import UNKNOWN_PROJECT, TaintLabel, join_lanes
+from aitopsy.sources._util import local_workspace_path
 
 _WIN_DRIVE = re.compile(r"^/?([A-Za-z]):(?:[\\/]+|$)(.*)$")
 _MNT_DRIVE = re.compile(r"^/mnt/[a-z](?:/|$)", re.IGNORECASE)
 TRUSTED_PATH_KEYS = ("cwd", "workspace", "workspace_root", "project_root")
-
-
-class _Turn(Protocol):
-    transport: Mapping[str, Any]
-    meta: Mapping[str, Any]
 
 
 class _Conv(Protocol):
@@ -69,28 +65,41 @@ def project_key_for_path(path: str) -> str | None:
     return f"{slug}-{hashlib.sha256(norm.encode('utf-8')).hexdigest()[:8]}"
 
 
-def _trusted_path(turn: _Turn) -> str | None:
-    for source in (getattr(turn, "transport", None) or {}, getattr(turn, "meta", None) or {}):
-        for key in TRUSTED_PATH_KEYS:
-            value = source.get(key)
-            if isinstance(value, str) and value.strip():
-                return value
-    return None
+def metadata_workspaces(source: Mapping[str, Any]) -> Iterator[str]:
+    """Native cwd plus absolute workspace aliases. A project name is not a directory."""
+    for key in TRUSTED_PATH_KEYS:
+        value = source.get(key)
+        if not isinstance(value, str) or not (value := value.strip()):
+            continue
+        if key == "cwd" and not value.lower().startswith("file://"):
+            yield value  # retain native cwd spellings such as UNC and home-relative paths
+        elif path := local_workspace_path(value):
+            yield path
+
+
+def trusted_workspaces(conv: _Conv) -> Iterator[str]:
+    """Identity uses the first path. Isolation checks every path, including later moves."""
+    if not may_join(conv.store_kind) or getattr(conv, "max_trust", None) is not None:
+        return
+    if conv.cwd:
+        yield from metadata_workspaces({"cwd": conv.cwd})
+    for turn in conv.turns:
+        transport = getattr(turn, "transport", None) or {}
+        meta = getattr(turn, "meta", None) or {}
+        # Kernel-supplied paths from the manifest and records with no message.
+        yield from transport.get("extra_workspaces", ())
+        if transport.get("untrusted_export") or meta.get("untrusted_export"):
+            continue
+        yield from metadata_workspaces(transport)
+        yield from metadata_workspaces(meta)
 
 
 def infer_project(conv: _Conv) -> str | None:
     """Explicit project, else a trusted ``cwd``/workspace path; never turn text."""
     if conv.project_id:
         return conv.project_id
-    if is_untrusted_store(conv.store_kind):
-        return None  # exports cannot assert a workspace
-    if conv.cwd:
-        return project_key_for_path(conv.cwd)
-    for turn in conv.turns:
-        path = _trusted_path(turn)
-        if path:
-            return project_key_for_path(path)
-    return None
+    path = next(trusted_workspaces(conv), None)
+    return project_key_for_path(path) if path else None
 
 
 def unknown_compartment(conv: _Conv) -> str:
@@ -126,8 +135,10 @@ __all__ = [
     "TRUSTED_PATH_KEYS",
     "assign_compartment",
     "infer_project",
+    "metadata_workspaces",
     "normalize_workspace_path",
     "project_key_for_path",
     "session_label",
+    "trusted_workspaces",
     "unknown_compartment",
 ]

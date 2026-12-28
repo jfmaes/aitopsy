@@ -30,6 +30,7 @@ from aitopsy.errors import PolicyBlockedError, UsageError
 from aitopsy.telemetry import (
     EVENT_ROLES,
     INVOCATION_KINDS,
+    query_event_probes,
     query_telemetry_events,
     summarize_telemetry_root,
 )
@@ -43,7 +44,8 @@ SOCKET_TIMEOUT_S = 5.0
 MCP_HTTP_BUDGET_S = 20.0
 _HEAVY_TOOL_SEM = threading.BoundedSemaphore(4)
 _HEAVY_TOOL_ACQUIRE_TIMEOUT_S = 1.0
-_HEAVY_TOOLS = frozenset({"query_events", "summarize_telemetry", "search_transcripts"})
+_HEAVY_TOOLS = frozenset({"query_events", "summarize_telemetry",
+                          "search_transcripts", "recall_evidence"})
 MAX_SEARCH_LIMIT = 50
 MAX_READ_LINES = 400
 MAX_READ_CHARS = 32_000
@@ -280,6 +282,20 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Include per-hit ranking diagnostics.",
                 },
             },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "recall_evidence",
+        "description": (
+            "Find up to five conversation and turn IDs for earlier requests. "
+            "Unscoped lookup within this lane. User-role matches may be quoted or automated. "
+            "Check original context with query_events before relying on them."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 512}},
             "required": ["query"],
             "additionalProperties": False,
         },
@@ -857,22 +873,27 @@ def _handle_one_rpc(
                     top_k=args.get("top_k", 15),
                     deadline=deadline,
                 )
-            elif name == "recall_transcripts":
+            elif name in ("recall_transcripts", "recall_evidence"):
+                evidence = name == "recall_evidence"
+                if evidence and set(args) != {"query"}:
+                    raise ValueError("recall_evidence accepts only query")
                 from aitopsy.recall import discover_lane_machine_dirs, recall_conversations
 
                 q = args.get("query")
                 if not isinstance(q, str) or not q.strip():
                     raise ValueError("query must be a non-empty string")
-                mdirs = store._resolve_machine_dirs()
-                if mdirs is None:
-                    mdirs = discover_lane_machine_dirs(store.root)
+                if evidence and len(q) > 512:
+                    raise ValueError("query exceeds 512 characters")
+                machine_dirs = store._resolve_machine_dirs()
+                mdirs = (discover_lane_machine_dirs(store.root) if machine_dirs is None
+                         else machine_dirs)
                 data = recall_conversations(
                     mdirs,
                     q,
                     allowed_lane=store.allowed_lane,
                     project=args.get("project") if isinstance(args.get("project"), str) else None,
                     project_only=bool(args.get("project_only", False)),
-                    limit=int(args.get("limit", 2)),
+                    limit=5 if evidence else int(args.get("limit", 2)),
                     exclude_conv_ids={
                         str(c)
                         for c in (args.get("exclude_conv_ids") or [])
@@ -885,6 +906,23 @@ def _handle_one_rpc(
                     },
                     explain=bool(args.get("explain", False)),
                 )
+                if evidence:
+                    from aitopsy.recall_evidence import evidence_hits, probes
+
+                    events = []
+                    partial = False
+                    if data["hits"]:
+                        for result in query_event_probes(
+                            store.root, probes(q), expected_lane=store.allowed_lane,
+                            machine_dirs=machine_dirs, deadline=deadline,
+                        ):
+                            partial |= bool(result.get("partial"))
+                            events.extend(result["events"])
+                    data = {
+                        "hits": evidence_hits(q, data["hits"], events),
+                        "abstained": data["abstained"],
+                        "partial": partial,
+                    }
             elif extra_tool_handler is not None and any(
                 t.get("name") == name for t in extra_tools
             ):

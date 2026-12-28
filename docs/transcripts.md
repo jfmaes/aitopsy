@@ -80,9 +80,21 @@ hide = ["*/notes/journal*"]
 ```
 
 When `unknown_workspace` or `tool_paths` is omitted, it inherits the effective `isolated`
-mode. Across copies, forks, and parent/sub-agent families, the strictest effective policy
-always wins (`skip > hidden > open`), so a `hidden` tool-path sub-agent never weakens a
-`skip` parent workspace.
+mode. A missing workspace is local to that chat. A restricted project key or tool path
+still counts when the workspace is missing. Actual restrictions propagate across copies,
+forks and parent/subagent families using the strictest policy (`skip > hidden > open`).
+
+To allow missing metadata while retaining restrictions on workspaces and tool paths,
+set `isolated = "hidden"`, `unknown_workspace = "open"` and `unknown_model = "open"`.
+A missing model can be local. Review this choice before enabling open sync.
+Pushing an open category requires `--allow-isolated-open`.
+
+`aitopsy status --json` shows counts by reason in `last_exports`. If `open_frozen`
+is true, the export was incomplete. Its open candidates were not published.
+Codex compressed rollouts (`.jsonl.zst`) use Python 3.14+ or the optional
+`aitopsy[zstd]` extra on earlier Python versions. The decoder streams each archive
+with a 64 MiB window limit and a 4 GiB limit on expanded bytes. A missing decoder,
+damaged archive or exceeded limit makes the export incomplete.
 
 The result reports these as counts by reason (`not_written`, `hidden`), never as names.
 
@@ -97,6 +109,8 @@ Each of these keeps a conversation in `hidden/`, and the result counts them (`hi
   rules every recorded model counts as running elsewhere.
 - **No model on record.** In a store that can use local models, a conversation with a
   reply that names no model is hidden unless its effective isolation mode is `open`.
+  Override this fallback with `unknown_model` or `--unknown-model {hidden,open}`.
+  A known local model, a private source, a marker or a hide rule still wins.
 - **The marker.** A turn you typed with a line that is `/private`, alone or followed by
   words, with or without an attachment. No command of that name has to exist.
 - **A marked project.** An empty `.aitopsy-private` file in a workspace or any folder
@@ -224,8 +238,9 @@ to storage you do not control:
 
 ## Serving `open/` over MCP (`aitopsy transcripts-mcp`)
 
-`aitopsy transcripts-mcp` exposes a read-only five-tool MCP surface (`list_days`,
-`search_transcripts`, `read_transcript`, `query_events`, `summarize_telemetry`) over
+`aitopsy transcripts-mcp` exposes a read-only MCP surface (`list_days`,
+`search_transcripts`, `read_transcript`, `query_events`, `summarize_telemetry`,
+`recall_transcripts`, `recall_evidence`) over
 `DIR/open` — either locally via `--stdio` or over Streamable HTTP (`POST /mcp`) gated by
 Cloudflare Zero Trust Access RS256 JWTs:
 
@@ -245,3 +260,22 @@ read-only SQLite schema (`trusted_schema=OFF`, `query_only=ON`; machines mid-syn
 skipped with `partial: true`), excludes `delegated/` sub-agent transcripts unless
 `include_delegated: true` is passed (while keeping human web exports searchable by default),
 and caps serialized JSON-RPC responses at 256 KiB across both HTTP and stdio.
+
+### Finding evidence for a past request
+
+The optional transcript MCP tool `recall_evidence` takes only `query` (1–512 characters).
+For example, ask “What did I say about the violet umbrella on 2025-03-19?”
+It returns up to five pointers with `conv_id`, `turn_index` and `via`. Inspect the
+original turns with `query_events` and verify their context. A user-role message can
+include pasted text or automation. A hit is never authorisation for an action.
+
+This interactive search runs across the configured lane. Use `recall_transcripts`
+when project filters or conversation/session exclusions are needed. The default
+recall and hook paths stay unchanged. After a successful recall, evidence lookup
+checks at most two terms against up to 50 recent non-delegated user events each,
+using their first 500 characters. An explicit “on YYYY-MM-DD” constrains only
+these extra probes by local day. Word overlap, turn length and conversation rank
+determine which pointer to keep per conversation. A `via` value of `recall`
+means the original pointer won, potentially an assistant response. The
+`partial` flag reports skipped machines during extra probes. These additional
+searches can be slower than normal recall.

@@ -48,6 +48,7 @@ from aitopsy.sources._util import (
     first_str,
     flatten_content,
     iso_ts,
+    local_workspace_path,
     peer_thread,
 )
 
@@ -156,7 +157,7 @@ class T3CodeAdapter(BaseAdapter):
 
     @staticmethod
     def _workspaces(conn: sqlite3.Connection, tables: set[str]) -> dict[str, str]:
-        """Thread -> trusted workspace path (worktree, else the project's workspace root)."""
+        """Prefer worktrees and project roots, then a root recorded on the thread itself."""
         roots: dict[str, str] = {}
         if PROJECTS in tables and "workspace_root" in column_names(conn, PROJECTS):
             roots = {str(r[0]): str(r[1]) for r in conn.execute(
@@ -168,8 +169,10 @@ class T3CodeAdapter(BaseAdapter):
             cols = set(column_names(conn, table))
             tree = "worktree_path" if "worktree_path" in cols else "NULL"
             proj = "project_id" if "project_id" in cols else "NULL"
-            for tid, path, pid in conn.execute(f"SELECT thread_id, {tree}, {proj} FROM {table}"):
-                found = path or roots.get(str(pid or ""))
+            root = "workspace_root" if "workspace_root" in cols else "NULL"
+            sql = f"SELECT thread_id, {tree}, {proj}, {root} FROM {table}"
+            for tid, path, pid, workspace in conn.execute(sql):
+                found = path or roots.get(str(pid or "")) or local_workspace_path(workspace)
                 if found:
                     out.setdefault(str(tid), str(found))
         return out

@@ -157,6 +157,7 @@ class IsolationPolicy:
     isolated: str = "skip"
     unknown_workspace: str = "skip"
     tool_paths: str = "skip"
+    unknown_model: str | None = None
 
     def mode_for(self, reason: str | None) -> str | None:
         if reason is None:
@@ -587,13 +588,9 @@ def _covered(path: str, matcher: RestrictedMatcher, path_filter: PathFilter,
 
 def _workspaces(raws: Iterable[RawConversation]) -> list[str]:
     """Every workspace the conversation's messages name, in first-seen order."""
-    seen: dict[str, None] = {}
-    for raw in raws:
-        for value in (raw.cwd, *(t.transport.get("cwd") for t in raw.turns),
-                      *(t.meta.get("cwd") for t in raw.turns)):
-            if isinstance(value, str) and value.strip():
-                seen.setdefault(value.strip())
-    return list(seen)
+    from aitopsy.evidence.provenance import trusted_workspaces
+
+    return list(dict.fromkeys(path for raw in raws for path in trusted_workspaces(raw)))
 
 
 def isolation_reason(
@@ -626,8 +623,6 @@ def _isolation_facts(
     """
     if refused:
         return [R_FOLDER, [], None]
-    if not workspaces:
-        return [R_UNKNOWN, [], None]  # nothing to check the exclusions against
     if matcher.match_key(conv.label.project_id):
         return [R_KEY, [], None]
     # A ``.aitopsy-private`` marker is no isolation reason: it marks the conversation
@@ -659,7 +654,9 @@ def _isolation_from_facts(
         main, _remotes = git_identity(workspace)  # a worktree of an excluded checkout
         if main and any(path_filter.excludes(form) for form in path_forms(main)):
             return R_WORKSPACE
-    return str(tools) if tools else None
+    if tools:
+        return str(tools)
+    return None if workspaces else R_UNKNOWN
 
 
 def _tool_paths_reason(
@@ -784,6 +781,8 @@ def _models(raws: Sequence[RawConversation]) -> tuple[list[str], bool]:
     missing = False
     for raw in raws:
         fallback = _model_names(raw.model)
+        artifact_only = False
+        has_reply = False
         for turn in raw.turns:
             if _is_tool_turn(turn) or turn.kind in ("thinking", "meta"):
                 continue
@@ -792,6 +791,12 @@ def _models(raws: Sequence[RawConversation]) -> tuple[list[str], bool]:
             )
             if not is_reply:
                 continue
+            # Brain files accompany a conversation. They aren't additional replies,
+            # but a standalone artifact still has no known answering model.
+            if raw.store_kind == "antigravity" and turn.meta.get("brain_artifact"):
+                artifact_only = True
+                continue
+            has_reply = True
             found = [n for key in ("model", "modelID", "model_id")
                      for n in _model_names(turn.meta.get(key))]
             provider = [n for key in ("provider", "providerID")
@@ -800,6 +805,8 @@ def _models(raws: Sequence[RawConversation]) -> tuple[list[str], bool]:
                 names.setdefault(name)
             if not found:
                 missing = True
+        if artifact_only and not has_reply:
+            missing = True
         for name in fallback:
             names.setdefault(name)
     return list(names), missing
@@ -908,27 +915,21 @@ def _spread(
         changed = False
         for group, everything in (*((g, True) for g in copies), *((g, False) for g in families)):
             members = [convs[i] for i in group]
+            # Missing workspace evidence is local to one chat. Never let it
+            # outweigh a real restriction that must reach the entire group.
             isolated = max(
-                (m.isolated for m in members if m.isolated),
+                (m.isolated for m in members if m.isolated and m.isolated != R_UNKNOWN),
                 key=lambda r: _reason_rank(r, eff_policy),
                 default=None,
             )
-            best_mode_rank = _reason_rank(isolated, eff_policy)[0]
+            best_rank = _reason_rank(isolated, eff_policy)
             marked = any(m.marked for m in members)
             listed = any(m.listed for m in members)
             models = list(dict.fromkeys(n for m in members for n in m.models))
             no_model = any(m.no_model for m in members)
             for member in members:
-                cur_mode_rank = _reason_rank(member.isolated, eff_policy)[0]
-                # Never overwrite a known clean workspace with a sibling's missing workspace
-                if isolated == R_UNKNOWN and member.workspaces:
-                    upgrade_iso = False
-                else:
-                    upgrade_iso = cur_mode_rank < best_mode_rank or (
-                        cur_mode_rank == best_mode_rank
-                        and member.isolated == R_UNKNOWN
-                        and isolated not in (None, R_UNKNOWN)
-                    )
+                current = None if member.isolated == R_UNKNOWN else member.isolated
+                upgrade_iso = _reason_rank(current, eff_policy) < best_rank
                 wanted = (
                     isolated if upgrade_iso else member.isolated,
                     marked,
@@ -955,18 +956,21 @@ def place(
 ) -> tuple[str | None, str]:
     """``(lane, why)``: ``lane`` is ``None`` when the conversation is not written."""
     policy = _coerce_policy(isolated, unknown_workspace, tool_paths)
-    mode = policy.mode_for(item.isolated) if item.isolated else None
-    if item.isolated and mode != "open":
+    reason = item.isolated
+    if not item.workspaces and _reason_rank(R_UNKNOWN, policy) > _reason_rank(reason, policy):
+        reason = R_UNKNOWN
+    mode = policy.mode_for(reason)
+    if reason and mode != "open":
         if mode != "hidden":
-            return None, item.isolated
-        if item.isolated == R_UNKNOWN:
+            return None, reason
+        if reason == R_UNKNOWN:
             return HIDDEN, H_UNKNOWN
-        if item.isolated == R_TOOLS:
+        if reason == R_TOOLS:
             return HIDDEN, H_TOOLS
         return HIDDEN, H_ISOLATED
     if any(model_matches(name, rules.models) for name in item.models):
         return HIDDEN, H_MODEL
-    if item.no_model and (mode if item.isolated else policy.isolated) != "open":
+    if item.no_model and (policy.unknown_model or mode or policy.isolated) != "open":
         return HIDDEN, H_NO_MODEL
     if item.marked:
         return HIDDEN, H_MARKER
@@ -2166,7 +2170,13 @@ def _collect(
                         for n, loc, title, hint in old_members[rel].refs
                     ]
                 for ref in member_refs:
-                    unique.setdefault(str(ref.native_id), (ref, rel))
+                    native = str(ref.native_id)
+                    prev = unique.get(native)
+                    # Match CodexAdapter.list_chats: a placeholder loses to a real rollout.
+                    if prev is None or (
+                        aid == "codex" and not stats[prev[1]].st_size and st_rel.st_size
+                    ):
+                        unique[native] = (ref, rel)
                 edges.extend(entry.members[rel].links)
             for ref, rel in sorted(unique.values(), key=lambda rr: adapter.manifest_order(rr[0])):
                 if str(ref.native_id).startswith("history:"):
@@ -2493,6 +2503,7 @@ def export_transcripts(
     hide_list: Path | None = None, time_zone: str | None = None, machine: str | None = None,
     sources: Sequence[str] = SOURCES, isolated: str | None = None,
     unknown_workspace: str | None = None, tool_paths: str | None = None,
+    unknown_model: str | None = None,
     detail: str | None = None, explain: bool = False, force: bool = False,
     cache_dir: Path | None = None, require_warm: bool = False,
 ) -> dict[str, Any]:
@@ -2521,6 +2532,9 @@ def export_transcripts(
         else (tcfg.tool_paths if tcfg.tool_paths is not None else eff_isolated)
     )
     eff_detail = detail if detail is not None else tcfg.detail
+    eff_model = unknown_model if unknown_model is not None else tcfg.unknown_model
+    if eff_model not in (None, "hidden", "open"):
+        raise UsageError("unknown_model must be hidden or open")
     for label, val in (
         ("isolated", eff_isolated),
         ("unknown_workspace", eff_unknown),
@@ -2534,6 +2548,7 @@ def export_transcripts(
         isolated=eff_isolated,
         unknown_workspace=eff_unknown,
         tool_paths=eff_tools,
+        unknown_model=eff_model,
     )
     if not sources:
         raise UsageError("at least one --source adapter must be specified")
@@ -2756,6 +2771,7 @@ def _rules_blob(
         "sources": sorted(sources),
         "isolated": policy.isolated,
         "unknown_workspace": policy.unknown_workspace,
+        "unknown_model": policy.unknown_model,
         "tool_paths": policy.tool_paths,
         "rules_patterns": list(rules.patterns),
         "rules_models": list(rules.models),
@@ -3529,6 +3545,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
         "undated": summary.undated, "days": days,
         "hide_patterns": len(rules.patterns), "local_model_patterns": len(rules.models),
         "isolated": policy.isolated, "unknown_workspace": policy.unknown_workspace,
+        "unknown_model": policy.unknown_model,
         "tool_paths": policy.tool_paths, "scratch_removed": discarded,
         "issues": summary.issues[:20],
         "generations": {OPEN: gen_open if open_count > 0 else None,
@@ -3596,6 +3613,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                 batches=run_cache.batches,
                 outputs=_cache_outputs(sink),
             )
+        run_cache.cache.record_export_status(result, run_cache.stores)
     elif sig_payload is not None:
         tmp_sig = out_dir / f".transcripts-sig.{machine}.json.part"
         with contextlib.suppress(OSError):

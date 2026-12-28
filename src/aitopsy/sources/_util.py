@@ -6,12 +6,18 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Iterator
+import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from urllib.parse import unquote
 
 from aitopsy.domain.evidence import AuthorKind, MessageKind
+from aitopsy.errors import MissingDependencyError
 from aitopsy.sources._visibility import (
     REASONING,
     declared_hidden,
@@ -27,6 +33,7 @@ from aitopsy.sources._visibility import (
 
 MAX_JSON_BYTES = 1024**3
 MAX_JSONL_LINE_BYTES = 16 * 1024**2  # one JSONL record; longer lines become diagnostics
+MAX_ZSTD_BYTES = 4 * 1024**3  # expanded bytes per compressed rollout, including skipped lines
 _SKIP_CHUNK = 1 << 20
 # Banner T3 Code prepends when a peer agent (not the human) sends a message.
 PEER_BANNER_RE = re.compile(
@@ -109,11 +116,67 @@ def load_json(path: str | os.PathLike[str], max_bytes: int = MAX_JSON_BYTES) -> 
         return json.load(handle)
 
 
-def _skip_rest_of_line(handle: Any) -> int:
+def zstd_decoder() -> ModuleType:
+    """Load the optional decoder only for stores with compressed rollouts."""
+    try:
+        module = "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
+        return import_module(module)
+    except ImportError as exc:
+        raise MissingDependencyError(
+            "Compressed Codex rollouts require Python 3.14+ or aitopsy[zstd]",
+            details={"extra": "zstd", "adapter_id": "codex"},
+        ) from exc
+
+
+@contextmanager
+def _zstd_reader(path: str | os.PathLike[str]) -> Iterator[Any]:
+    zstd = zstd_decoder()
+    options = {zstd.DecompressionParameter.window_log_max: 26}  # 64 MiB decoder window
+    try:
+        with zstd.ZstdFile(path, "rb", options=options) as stream:
+            yield stream
+    except (zstd.ZstdError, EOFError) as exc:
+        raise ValueError("invalid or truncated Zstandard rollout") from exc
+
+
+def _limited_zstd_read(read: Callable[[int], bytes]) -> Callable[[int], bytes]:
+    remaining = MAX_ZSTD_BYTES
+
+    def bounded(size: int) -> bytes:
+        nonlocal remaining
+        chunk = read(min(size, remaining + 1))
+        remaining -= len(chunk)
+        if remaining < 0:
+            raise ValueError("expanded Zstandard rollout exceeds size limit")
+        return chunk
+
+    return bounded
+
+
+def validate_zstd(path: str | os.PathLike[str]) -> None:
+    """Verify every frame, including a truncated tail beyond a valid header."""
+    with _zstd_reader(path) as stream:
+        read = _limited_zstd_read(stream.read)
+        while read(_SKIP_CHUNK):
+            pass
+
+
+@contextmanager
+def _jsonl_readline(path: str | os.PathLike[str]) -> Iterator[Callable[[int], bytes]]:
+    """Keep the original file frozen. Stream compressed JSONL with bounded memory."""
+    if not os.fspath(path).endswith(".jsonl.zst"):
+        with open(path, "rb") as handle:
+            yield handle.readline
+        return
+    with _zstd_reader(path) as stream:
+        yield _limited_zstd_read(stream.readline)
+
+
+def _skip_rest_of_line(readline: Callable[[int], bytes]) -> int:
     """Consume up to and including the next newline in bounded chunks; bytes consumed."""
     skipped = 0
     while True:
-        chunk = handle.readline(_SKIP_CHUNK)
+        chunk = readline(_SKIP_CHUNK)
         skipped += len(chunk)
         if not chunk or chunk.endswith(b"\n"):
             return skipped
@@ -127,18 +190,18 @@ def oversized_marker(length: int) -> bytes:
 def bounded_lines(
     path: str | os.PathLike[str], *, max_line_bytes: int = MAX_JSONL_LINE_BYTES
 ) -> Iterator[tuple[int, int, int, bytes | None]]:
-    """Physical rows with byte offsets. None marks a line discarded in bounded chunks."""
+    """Rows with decoded byte offsets. None marks a line discarded in bounded chunks."""
     offset = 0
-    with open(path, "rb") as handle:
+    with _jsonl_readline(path) as readline:
         line_no = 0
         while True:
-            raw = handle.readline(max_line_bytes + 1)
+            raw = readline(max_line_bytes + 1)
             if not raw:
                 return
             line_no += 1
             start = offset
             if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
-                length = len(raw) + _skip_rest_of_line(handle)
+                length = len(raw) + _skip_rest_of_line(readline)
                 offset = start + length
                 yield line_no, start, offset, None
                 continue
@@ -441,6 +504,23 @@ def first_str(obj: Any, *keys: str) -> str | None:
     return None
 
 
+def local_workspace_path(value: Any) -> str | None:
+    """Absolute host path for project identity and marker checks, including local file URIs."""
+    if not isinstance(value, str) or not value:
+        return None
+    if value.lower().startswith("file:///"):
+        if "?" in value or "#" in value:
+            return None
+        try:
+            value = unquote(value[7:], errors="strict")
+        except UnicodeDecodeError:
+            return None
+        value = re.sub(r"^/([A-Za-z]:/)", r"\1", value)
+    if value.startswith(("//", "/\\")) or re.search(r"[\x00\r\n]", value):
+        return None
+    return value if re.match(r"^(?:/|[A-Za-z]:[\\/])", value) else None
+
+
 def json_pointer(*parts: Any) -> str:
     escaped = (str(p).replace("~", "~0").replace("/", "~1") for p in parts)
     return "/" + "/".join(escaped)
@@ -501,6 +581,7 @@ __all__ = [
     "iter_jsonl",
     "json_pointer",
     "load_json",
+    "local_workspace_path",
     "message_kind_for",
     "oversized_marker",
     "peer_thread",
@@ -510,5 +591,7 @@ __all__ = [
     "store_id_for",
     "tool_meta",
     "usage_tokens",
+    "validate_zstd",
     "visible_tool_output",
+    "zstd_decoder",
 ]

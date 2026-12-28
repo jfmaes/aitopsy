@@ -195,7 +195,7 @@ LINKS_UNREAD = "links_unread:"  # + store id: its wrapper links could not be rea
 # Thread origin -> the transport origin authorship already understands (evidence.authorship).
 _TRANSPORT_ORIGIN = {"exec": "harness", "subagent": "subagent"}
 _FACT_ERRORS = (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError)
-_FILE_THREAD = re.compile(r"(?i)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$")
+_FILE_THREAD = re.compile(r"(?i)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl(?:\.zst)?$")
 
 
 def is_history_ref(locator: Any) -> bool:

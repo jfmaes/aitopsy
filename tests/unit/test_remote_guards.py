@@ -120,6 +120,7 @@ def test_run_push_forwards_cli_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         ({"isolated": "open"}, ["isolated", "unknown_workspace", "tool_paths"]),
         ({"isolated": "hidden", "unknown_workspace": "open"}, ["unknown_workspace"]),
         ({"isolated": "skip", "tool_paths": "open"}, ["tool_paths"]),
+        ({"isolated": "hidden", "unknown_model": "open"}, ["unknown_model"]),
     ],
 )
 def test_open_push_refused_while_isolation_is_open(

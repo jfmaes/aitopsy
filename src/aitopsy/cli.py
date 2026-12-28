@@ -478,6 +478,10 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
                  help="conversations with no workspace on record (e.g. web exports): "
                       "skip, hidden, or open (default: [transcripts].unknown_workspace "
                       "or --isolated)"),
+            _opt("--unknown-model", choices=("hidden", "open"), default=None,
+                 help="replies without model metadata in local-capable stores "
+                      "(default: [transcripts].unknown_model or the effective isolation "
+                      "mode, with skip treated as hidden). Other privacy rules still apply"),
             _opt("--tool-paths", dest="tool_paths",
                  choices=("skip", "hidden", "open"), default=None,
                  help="ordinary-workspace conversations whose tool calls touched an "
@@ -974,6 +978,7 @@ def _render_status(result: dict[str, Any], out: TextIO) -> None:
         f"detail={priv.get('detail', 'prose')} | "
         f"isolated={priv.get('isolated', 'skip')} | "
         f"unknown_workspace={priv.get('unknown_workspace', 'skip')} | "
+        f"unknown_model={priv.get('unknown_model', 'inherit')} | "
         f"tool_paths={priv.get('tool_paths', 'hidden')} | "
         f"scrub_hidden={'on' if priv.get('scrub_hidden', True) else 'off'}\n"
     )
@@ -1022,6 +1027,15 @@ def _render_status(result: dict[str, Any], out: TextIO) -> None:
                 by_h = le.get("stores_by_harness") or {}
                 summary = ", ".join(f"{k}={v}" for k, v in by_h.items()) or "none"
                 out.write(f"  {le.get('machine', '?')}: {summary}\n")
+                totals = le.get("conversations")
+                if totals:
+                    out.write(f"    open candidates={totals.get('open', 0)}, "
+                              f"hidden={totals.get('hidden', 0)}\n")
+                for category in ("hidden", "not_written"):
+                    reasons = le.get(category) or {}
+                    if reasons:
+                        counts = ", ".join(f"{k}={v}" for k, v in reasons.items())
+                        out.write(f"    {category}: {counts}\n")
         else:
             out.write("\nHarnesses: not scanned (pass --scan to probe live local stores)\n")
 

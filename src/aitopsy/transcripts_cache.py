@@ -30,6 +30,7 @@ import json
 import os
 import sqlite3
 import struct
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -74,6 +75,37 @@ def cache_file(cache_dir: Path, out_dir: Path, machine: str) -> Path:
     real = os.path.realpath(os.fspath(out_dir))
     key = hashlib.sha256(f"{real}\0{machine}".encode()).hexdigest()[:24]
     return Path(cache_dir).expanduser() / "transcripts" / f"{key}.sqlite"
+
+
+def read_export_status(path: Path) -> dict[str, Any] | None:
+    """Read only the latest export summary, without initializing or repairing a cache."""
+    with contextlib.suppress(OSError, sqlite3.Error, ValueError, TypeError):
+        if path.is_symlink() or not path.is_file():
+            return None
+        uri = path.absolute().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
+            conn.execute("PRAGMA trusted_schema = OFF")
+            conn.execute("BEGIN")
+            meta = dict(conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('valid', 'export_status')"
+            ))
+            valid = meta.get("valid") == "1"
+            if "export_status" in meta:
+                status = json.loads(meta["export_status"])
+                if isinstance(status, dict) and status.get("complete") is valid:
+                    return status
+            elif valid:  # Older caches embed the result in a much larger signature.
+                row = conn.execute(
+                    "SELECT json_extract(value, '$.result') FROM meta WHERE key = 'fast_sig'"
+                ).fetchone()
+                if row and row[0]:
+                    result = json.loads(row[0])
+                    if isinstance(result, dict) and result.get("complete") is True:
+                        result["stores_by_harness"] = dict(conn.execute(
+                            "SELECT adapter_id, count(*) FROM stores GROUP BY adapter_id"
+                        ))
+                        return result
+    return None
 
 
 def pack_obs(obs: Iterable[tuple[bytes, int, str, bool, bool]]) -> bytes:
@@ -171,6 +203,19 @@ class TranscriptCache:
     def revalidate(self) -> None:
         """Undo :meth:`invalidate` for a run that stopped before touching the mirror."""
         self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('valid', '1')")
+
+    def record_export_status(self, result: Mapping[str, Any], stores: Iterable[StoreEntry]) -> None:
+        """Track a frozen run too, without making its incomplete cache reusable."""
+        status = {k: result[k] for k in (
+            "detail", "time_zone", "complete", "open_frozen", "unreadable", "hidden", "not_written",
+            "conversations",
+        )}
+        status["stores_by_harness"] = Counter(st.adapter_id for st in stores)
+        with contextlib.suppress(sqlite3.Error):
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('export_status', ?)",
+                (json.dumps(status),),
+            )
 
     def json_meta(self, key: str) -> Any:
         row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -326,5 +371,5 @@ class TranscriptCache:
 
 __all__ = [
     "CACHE_VERSION", "MemberEntry", "StoreEntry", "TranscriptCache", "cache_file",
-    "pack_blocks", "pack_obs", "unpack_blocks", "unpack_obs",
+    "pack_blocks", "pack_obs", "read_export_status", "unpack_blocks", "unpack_obs",
 ]
