@@ -1353,3 +1353,82 @@ def test_granular_isolation_monotonic_propagation_and_cli_overrides(
     assert data2["unknown_workspace"] == "skip" and data2["tool_paths"] == "skip"
     assert data2["conversations"] == {"open": 0, "hidden": 0}, data2
     assert _all_text(tmp_path) == ""
+
+
+def test_spread_does_not_overwrite_known_clean_workspace_with_unknown() -> None:
+    """A workspace-less sibling/subagent must not taint a known clean workspace as R_UNKNOWN."""
+    from aitopsy.transcripts import R_UNKNOWN, R_WORKSPACE, IsolationPolicy, _Conv, _spread
+
+    policy = IsolationPolicy(isolated="hidden", unknown_workspace="hidden", tool_paths="hidden")
+    known_clean = _Conv(
+        conv=None,
+        workspaces=["/home/user/projects/aitopsy"],
+        keys=["aitopsy"],
+        natives=[("codex", "s1")],
+        models=["gpt-5"],
+        no_model=False,
+        marked=False,
+        isolated=None,
+        copy_of=None,
+        fork_of=None,
+        replies=frozenset(),
+        conv_id="c1",
+    )
+    subagent_no_ws = _Conv(
+        conv=None,
+        workspaces=[],
+        keys=[],
+        natives=[("codex", "s2")],
+        models=["gpt-5"],
+        no_model=False,
+        marked=False,
+        isolated=R_UNKNOWN,
+        copy_of=None,
+        fork_of=None,
+        replies=frozenset(),
+        conv_id="c2",
+    )
+    _spread(
+        [known_clean, subagent_no_ws],
+        links=[(("codex", "s1"), ("codex", "s2"))],
+        policy=policy,
+    )
+    assert known_clean.isolated is None
+    assert subagent_no_ws.isolated == R_UNKNOWN
+
+    # Real isolation (e.g. R_WORKSPACE) MUST still propagate to linked family members.
+    known_clean2 = _Conv(
+        conv=None,
+        workspaces=["/home/user/projects/aitopsy"],
+        keys=["aitopsy"],
+        natives=[("codex", "s3")],
+        models=["gpt-5"],
+        no_model=False,
+        marked=False,
+        isolated=None,
+        copy_of=None,
+        fork_of=None,
+        replies=frozenset(),
+        conv_id="c3",
+    )
+    restricted_sib = _Conv(
+        conv=None,
+        workspaces=["/home/user/projects/clients/acme"],
+        keys=["acme"],
+        natives=[("codex", "s4")],
+        models=["gpt-5"],
+        no_model=False,
+        marked=False,
+        isolated=R_WORKSPACE,
+        copy_of=None,
+        fork_of=None,
+        replies=frozenset(),
+        conv_id="c4",
+    )
+    _spread(
+        [known_clean2, restricted_sib],
+        links=[(("codex", "s3"), ("codex", "s4"))],
+        policy=policy,
+    )
+    assert known_clean2.isolated == R_WORKSPACE
+    assert restricted_sib.isolated == R_WORKSPACE

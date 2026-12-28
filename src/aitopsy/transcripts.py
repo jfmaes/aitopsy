@@ -920,11 +920,15 @@ def _spread(
             no_model = any(m.no_model for m in members)
             for member in members:
                 cur_mode_rank = _reason_rank(member.isolated, eff_policy)[0]
-                upgrade_iso = cur_mode_rank < best_mode_rank or (
-                    cur_mode_rank == best_mode_rank
-                    and member.isolated == R_UNKNOWN
-                    and isolated not in (None, R_UNKNOWN)
-                )
+                # Never overwrite a known clean workspace with a sibling's missing workspace
+                if isolated == R_UNKNOWN and member.workspaces:
+                    upgrade_iso = False
+                else:
+                    upgrade_iso = cur_mode_rank < best_mode_rank or (
+                        cur_mode_rank == best_mode_rank
+                        and member.isolated == R_UNKNOWN
+                        and isolated not in (None, R_UNKNOWN)
+                    )
                 wanted = (
                     isolated if upgrade_iso else member.isolated,
                     marked,
