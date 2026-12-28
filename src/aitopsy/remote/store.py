@@ -118,6 +118,7 @@ class ServerLaneStore:
         self.generations_dir = self.root / "generations"
         self.pointers_dir = self.root / "pointers"
         self.indexes_dir = self.root / "indexes"
+        self.mcp_state_dir = self.root / "mcp_state"
         self._lane_marker = self.root / ".aitopsy-lane"
         self._lock = threading.RLock()
         self._machine_locks: dict[str, _RWLock] = {}
@@ -128,6 +129,7 @@ class ServerLaneStore:
             self.generations_dir,
             self.pointers_dir,
             self.indexes_dir,
+            self.mcp_state_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
             if os.name == "posix":
@@ -247,6 +249,99 @@ class ServerLaneStore:
         validate_machine_name(machine)
         validate_generation_id(generation)
         return self.generations_dir / machine / generation
+
+    def mcp_state_path(self, machine: str) -> Path:
+        validate_machine_name(machine)
+        return self.mcp_state_dir / f"{machine}.json"
+
+    def _remove_mcp_state(self, machine: str) -> None:
+        sp = self.mcp_state_path(machine)
+        if sp.exists() and not sp.is_symlink():
+            with contextlib.suppress(OSError):
+                sp.unlink()
+        for tmp in self.mcp_state_dir.glob(f".{machine}.json.*.tmp"):
+            if tmp.is_file() and not tmp.is_symlink():
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+
+    def machine_write_lock(self, machine: str) -> contextlib.AbstractContextManager[None]:
+        """Acquire exclusive per-machine write lock (outer lock before ``self._lock``)."""
+        validate_machine_name(machine)
+        return self._machine_rwlock(machine).write_lock()
+
+    def commit_staged_generation_locked(
+        self,
+        machine: str,
+        generation: str,
+        stage_dir: Path,
+        *,
+        origin: str = "mcp_ingest",
+    ) -> dict[str, Any]:
+        """Commit an already-verified ``stage_dir`` while holding ``machine_write_lock``."""
+        validate_machine_name(machine)
+        validate_generation_id(generation)
+        final_dir = self._generation_dir(machine, generation)
+        with self._lock:
+            current = self.get_pointer(machine)
+            cur_epoch = self._pointer_epoch(current)
+            final_dir.parent.mkdir(parents=True, exist_ok=True)
+            if not final_dir.exists():
+                os.replace(stage_dir, final_dir)
+            else:
+                ok_ex, _reason_ex = validate_machine_telemetry_dir(
+                    self.root,
+                    final_dir,
+                    expected_lane=self.manifest_lane,
+                    machine_name=machine,
+                    verify_markdown_digest=True,
+                )
+                if not ok_ex:
+                    shutil.rmtree(final_dir, ignore_errors=True)
+                    os.replace(stage_dir, final_dir)
+            next_epoch = cur_epoch + 1
+            pointer: dict[str, Any] = {
+                "machine": machine,
+                "lane": self.lane,
+                "generation": generation,
+                "status": "active",
+                "epoch": next_epoch,
+                "updated_at": _utc_now(),
+                "bundle_sha256": None,
+                "origin": origin,
+            }
+            prev_gen_for_log = (
+                str(current["generation"])
+                if isinstance(current, dict)
+                and current.get("status") == "active"
+                and isinstance(current.get("generation"), str)
+                else None
+            )
+            prev_convs: dict[str, str] = {}
+            if prev_gen_for_log:
+                with contextlib.suppress(OSError, UsageError):
+                    prev_convs = dict(
+                        self._load_or_build_delta_index(machine, prev_gen_for_log).get(
+                            "conv_digests"
+                        )
+                        or {}
+                    )
+            _atomic_write_json(self._pointer_path(machine), pointer)
+            new_convs: dict[str, str] | None = None
+            with contextlib.suppress(OSError, UsageError):
+                idx = compute_machine_delta_index(final_dir, expected_lane=self.manifest_lane)
+                new_convs = dict(idx.get("conv_digests") or {})
+                _atomic_write_json(self._index_path(machine, generation), idx)
+            if new_convs is not None:
+                with contextlib.suppress(OSError, sqlite3.Error):
+                    self.change_log.record_diff(machine, generation, prev_convs, new_convs)
+            self._gc_old_indexes(machine, generation)
+            self._notify_evict(machine)
+            mach_gen_root = self.generations_dir / machine
+            if mach_gen_root.is_dir():
+                for old in list(mach_gen_root.iterdir()):
+                    if old.name != generation and old.is_dir() and not old.is_symlink():
+                        shutil.rmtree(old, ignore_errors=True)
+            return {**pointer, "committed": True, "noop": False}
 
     def _index_path(self, machine: str, generation: str) -> Path:
         validate_machine_name(machine)
@@ -482,6 +577,7 @@ class ServerLaneStore:
                             or {}
                         )
                 _atomic_write_json(self._pointer_path(machine), pointer)
+                self._remove_mcp_state(machine)
                 # Cache delta index for fast subsequent incremental pushes
                 new_convs: dict[str, str] | None = None
                 with contextlib.suppress(OSError, UsageError):
@@ -689,6 +785,7 @@ class ServerLaneStore:
                         or {}
                     )
                 _atomic_write_json(self._pointer_path(machine), pointer)
+                self._remove_mcp_state(machine)
                 new_convs: dict[str, str] | None = None
                 with contextlib.suppress(OSError, UsageError):
                     idx = compute_machine_delta_index(
@@ -749,6 +846,7 @@ class ServerLaneStore:
                         or {}
                     )
             _atomic_write_json(self._pointer_path(machine), pointer)
+            self._remove_mcp_state(machine)
             with contextlib.suppress(OSError, sqlite3.Error):
                 self.change_log.record_machine_withdrawal(machine, prev_convs)
             self._gc_old_indexes(machine, None)

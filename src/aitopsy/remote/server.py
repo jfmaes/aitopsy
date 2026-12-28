@@ -23,7 +23,8 @@ from typing import Any, TextIO
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from aitopsy.cf_access import CfAccessVerifier, load_cf_access_config
-from aitopsy.errors import UsageError
+from aitopsy.config import AitopsyConfig
+from aitopsy.errors import PolicyBlockedError, UsageError
 from aitopsy.recall import RecallDbPool, recall_conversations
 from aitopsy.remote.bundle import (
     DEFAULT_MAX_EXPANDED_BYTES,
@@ -31,6 +32,7 @@ from aitopsy.remote.bundle import (
     validate_generation_id,
     validate_machine_name,
 )
+from aitopsy.remote.mcp_ingest import LOG_CONVERSATION_TOOL, ingest_mcp_conversation
 from aitopsy.remote.store import ServerLaneStore
 from aitopsy.transcripts_mcp import (
     MAX_BODY_BYTES,
@@ -76,6 +78,9 @@ def make_remote_server(
     cf_access: CfAccessVerifier | None = None,
     allowed_hosts: tuple[str, ...] = (),
     allow_unauthenticated_loopback: bool = False,
+    allow_mcp_ingest: bool = False,
+    allow_cf_mcp_ingest: bool = False,
+    config: AitopsyConfig | None = None,
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
     max_expanded_bytes: int = DEFAULT_MAX_EXPANDED_BYTES,
 ) -> ThreadingHTTPServer:
@@ -143,7 +148,25 @@ def make_remote_server(
         return False, HTTPStatus.UNAUTHORIZED, "unauthorized"
 
     put_sem = threading.BoundedSemaphore(2)
+    mcp_ingest_sem = threading.BoundedSemaphore(4)
     put_chunk_bytes = 65_536
+
+    def _authorize_mcp_ingest_machine(headers: Any, machine: str) -> None:
+        if not has_auth and allow_unauthenticated_loopback and host in _LOOPBACK_HOSTS:
+            return
+        bearer = _extract_bearer(headers.get("Authorization"))
+        if _const_eq(bearer, lane_token):
+            return
+        expected_mach = m_tokens.get(machine)
+        if expected_mach and _const_eq(bearer, expected_mach):
+            return
+        if bearer and any(_const_eq(bearer, v) for v in m_tokens.values()):
+            raise PolicyBlockedError(f"token not authorized for {machine}")
+        if allow_cf_mcp_ingest and store.lane == "open" and cf_access is not None:
+            jwt_hdr = (headers.get("Cf-Access-Jwt-Assertion") or "").strip()
+            if cf_access.verify(jwt_hdr) is not None:
+                return
+        raise PolicyBlockedError("unauthorized for MCP write")
 
     class _Handler(BaseHTTPRequestHandler):
         timeout = SOCKET_TIMEOUT_S
@@ -619,8 +642,45 @@ def make_remote_server(
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._send_json(HTTPStatus.OK, _rpc_error(None, -32700, "Parse error"))
                 return
+            req_deadline = time.monotonic() + MCP_HTTP_BUDGET_S
+            extra_tools = (LOG_CONVERSATION_TOOL,) if allow_mcp_ingest else ()
+            extra_handler = None
+            if allow_mcp_ingest:
+                req_headers = self.headers
+                batch_writes = 0
+
+                def _handle_extra(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
+                    nonlocal batch_writes
+                    if tool_name != "log_conversation":
+                        raise UsageError(f"unknown tool: {tool_name}")
+                    if batch_writes >= 1:
+                        raise UsageError(
+                            "at most one log_conversation call is allowed per JSON-RPC batch"
+                        )
+                    batch_writes += 1
+                    if not mcp_ingest_sem.acquire(timeout=2.0):
+                        raise UsageError("server busy: too many concurrent MCP writes; retry")
+                    try:
+                        return ingest_mcp_conversation(
+                            store,
+                            tool_args,
+                            config=config,
+                            authorize_machine=lambda m: _authorize_mcp_ingest_machine(
+                                req_headers, m
+                            ),
+                            deadline=req_deadline,
+                        )
+                    finally:
+                        mcp_ingest_sem.release()
+
+                extra_handler = _handle_extra
+
             reply = handle_rpc(
-                mcp_store, payload, deadline=time.monotonic() + MCP_HTTP_BUDGET_S
+                mcp_store,
+                payload,
+                deadline=req_deadline,
+                extra_tools=extra_tools,
+                extra_tool_handler=extra_handler,
             )
             if reply is None:
                 self._send_json(HTTPStatus.ACCEPTED, None)
@@ -668,6 +728,14 @@ def run_server(args: Any, ctx: Any, *, err: TextIO | None = None) -> int:
         cf_access = CfAccessVerifier(load_cf_access_config(Path(cf_path)))
 
     allow_unauth = bool(getattr(args, "allow_unauthenticated_loopback", False))
+    allow_mcp_ingest = bool(getattr(args, "allow_mcp_ingest", False)) or bool(
+        scfg.allow_mcp_ingest
+    )
+    allow_cf_mcp_ingest = bool(getattr(args, "allow_cf_mcp_ingest", False)) or bool(
+        scfg.allow_cf_mcp_ingest
+    )
+    if allow_cf_mcp_ingest and not allow_mcp_ingest:
+        raise UsageError("--allow-cf-mcp-ingest requires --allow-mcp-ingest")
     allowed_hosts = tuple(getattr(args, "allowed_hosts", None) or ())
     max_upload = int(scfg.max_upload_mb) * 1024 * 1024
     max_expanded = int(scfg.max_expanded_mb) * 1024 * 1024
@@ -682,12 +750,16 @@ def run_server(args: Any, ctx: Any, *, err: TextIO | None = None) -> int:
         cf_access=cf_access,
         allowed_hosts=allowed_hosts,
         allow_unauthenticated_loopback=allow_unauth,
+        allow_mcp_ingest=allow_mcp_ingest,
+        allow_cf_mcp_ingest=allow_cf_mcp_ingest,
+        config=ctx.config,
         max_upload_bytes=max_upload,
         max_expanded_bytes=max_expanded,
     )
     err_out.write(
-        f"aitopsy server (--lane {lane}) listening on http://{host}:{port} "
-        f"(root={store.root})\n"
+        f"aitopsy server (--lane {lane}, mcp_ingest={'on' if allow_mcp_ingest else 'off'}, "
+        f"cf_mcp_ingest={'on' if allow_cf_mcp_ingest else 'off'}) "
+        f"listening on http://{host}:{port} (root={store.root})\n"
     )
     err_out.flush()
     try:

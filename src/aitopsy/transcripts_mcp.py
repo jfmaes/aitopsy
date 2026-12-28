@@ -16,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +26,7 @@ from urllib.parse import urlparse, urlsplit
 
 from aitopsy import __version__
 from aitopsy.cf_access import CfAccessVerifier, load_cf_access_config
-from aitopsy.errors import UsageError
+from aitopsy.errors import PolicyBlockedError, UsageError
 from aitopsy.telemetry import (
     EVENT_ROLES,
     INVOCATION_KINDS,
@@ -741,7 +741,12 @@ def _valid_rpc_id(value: Any) -> bool:
 
 
 def _handle_one_rpc(
-    store: TranscriptStore, payload: Any, *, deadline: float | None = None
+    store: TranscriptStore,
+    payload: Any,
+    *,
+    deadline: float | None = None,
+    extra_tools: Sequence[dict[str, Any]] = (),
+    extra_tool_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
         return _rpc_error(None, -32600, "Invalid Request")
@@ -770,7 +775,8 @@ def _handle_one_rpc(
     if method == "ping":
         return _rpc_result(msg_id, {})
     if method == "tools/list":
-        return _rpc_result(msg_id, {"tools": TOOLS})
+        tools_out = list(TOOLS) + list(extra_tools) if extra_tools else TOOLS
+        return _rpc_result(msg_id, {"tools": tools_out})
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") if "arguments" in params else {}
@@ -879,9 +885,13 @@ def _handle_one_rpc(
                     },
                     explain=bool(args.get("explain", False)),
                 )
+            elif extra_tool_handler is not None and any(
+                t.get("name") == name for t in extra_tools
+            ):
+                data = extra_tool_handler(str(name), args)
             else:
                 return _rpc_error(msg_id, -32601, f"Unknown tool: {name}")
-        except (UsageError, TypeError, ValueError) as exc:
+        except (UsageError, PolicyBlockedError, TypeError, ValueError) as exc:
             return _rpc_result(msg_id, {
                 "content": [{"type": "text", "text": f"Error: {exc}"}],
                 "isError": True,
@@ -897,7 +907,12 @@ def _handle_one_rpc(
 
 
 def handle_rpc(
-    store: TranscriptStore, payload: Any, *, deadline: float | None = None
+    store: TranscriptStore,
+    payload: Any,
+    *,
+    deadline: float | None = None,
+    extra_tools: Sequence[dict[str, Any]] = (),
+    extra_tool_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | list[Any] | None:
     """Process one JSON-RPC 2.0 MCP message or batch; returns ``None`` for notifications."""
     if isinstance(payload, list):
@@ -906,10 +921,25 @@ def handle_rpc(
         replies = [
             r
             for item in payload
-            if (r := _handle_one_rpc(store, item, deadline=deadline)) is not None
+            if (
+                r := _handle_one_rpc(
+                    store,
+                    item,
+                    deadline=deadline,
+                    extra_tools=extra_tools,
+                    extra_tool_handler=extra_tool_handler,
+                )
+            )
+            is not None
         ]
         return replies or None
-    return _handle_one_rpc(store, payload, deadline=deadline)
+    return _handle_one_rpc(
+        store,
+        payload,
+        deadline=deadline,
+        extra_tools=extra_tools,
+        extra_tool_handler=extra_tool_handler,
+    )
 
 
 def _rpc_result(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:

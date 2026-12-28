@@ -906,6 +906,7 @@ aitopsy skill {show,install} [--target {agents,claude,codex,cursor}] [--dir DIR]
 ```text
 aitopsy server [--lane {open,private}] [--root DIR] [--host HOST] [--port PORT]
                [--token-env ENV] [--cf-access-config FILE] [--allowed-host HOST]...
+               [--allow-mcp-ingest] [--allow-cf-mcp-ingest]
                [--allow-unauthenticated-loopback]
 aitopsy push --root DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azure_blob}]
              [--endpoint URL] [--bucket NAME] [--prefix PREFIX] [--token-env ENV]
@@ -914,6 +915,11 @@ aitopsy pull --out DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azu
              [--endpoint URL] [--bucket NAME] [--prefix PREFIX] [--token-env ENV]
              [--machine NAME] [--dry-run] [--json]
 ```
+
+The server's MCP endpoint is read-only by default. To enable `log_conversation`
+for authorized bearer tokens, pass `--allow-mcp-ingest` or set `allow_mcp_ingest = true`
+under `[server]`. On the open lane, verified Cloudflare Access identities can also write
+if you enable `--allow-cf-mcp-ingest` or `[server].allow_cf_mcp_ingest` in addition.
 
 See [remote-sync.md](remote-sync.md) for authentication, exact-origin egress enforcement,
 `--withdraw` erasure guards, `--allow-isolated-open`, and S3/Azure Blob options.

@@ -231,6 +231,8 @@ class ServerConfig:
     machine_tokens: dict[str, str] = field(default_factory=dict)
     max_upload_mb: int = 256
     max_expanded_mb: int = 512
+    allow_mcp_ingest: bool = False
+    allow_cf_mcp_ingest: bool = False
 
 
 _SECTIONS: dict[str, type] = {

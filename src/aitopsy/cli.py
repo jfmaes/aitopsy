@@ -516,7 +516,7 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
         ),
     ),
     "server": (
-        "Run a single-lane central aitopsy sync + read-only MCP server (--lane open or private).",
+        "Run a single-lane central aitopsy sync + MCP server (--lane open or private).",
         (
             _opt("--lane", choices=("open", "private"), default=None,
                  help="single lane served by this process (default: [server].lane or open)"),
@@ -534,6 +534,12 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
             _opt("--allowed-host", dest="allowed_hosts", action="append", default=None,
                  metavar="HOST",
                  help="additional Host/Origin hostname accepted beyond loopback (repeatable)"),
+            _opt("--allow-mcp-ingest", dest="allow_mcp_ingest", action="store_true",
+                 help="opt in to MCP write tool log_conversation for bearer tokens "
+                      "(default: read-only /mcp)"),
+            _opt("--allow-cf-mcp-ingest", dest="allow_cf_mcp_ingest", action="store_true",
+                 help="also allow verified Cloudflare Access JWTs on --lane open to call "
+                      "log_conversation (requires --allow-mcp-ingest)"),
             _opt("--allow-unauthenticated-loopback", action="store_true",
                  help="allow HTTP without auth on loopback only (for local dev/tests)"),
         ),
