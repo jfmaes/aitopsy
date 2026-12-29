@@ -252,6 +252,7 @@ def test_status_reads_cached_reasons_and_shows_when_open_publication_freezes(
     assert data["last_exports"] == [{
         "machine": "box", "complete": True, "open_frozen": False, "detail": "prose",
         "zone": "UTC", "stores_by_harness": {"claude_code": 1}, "unreadable": 0,
+        "recovered_codex_gaps": 0,
         "conversations": {"open": 1, "hidden": 1}, "hidden": {"marker": 1}, "not_written": {},
     }]
     # A previous-version cache kept only the fast signature. An interrupted export

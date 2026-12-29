@@ -14,7 +14,7 @@ import os
 import pickle
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,7 @@ def make_pool(workers: int) -> ProcessPoolExecutor:
 # Pass 1: one chat at a time, and one batch plan for serial and parallel runs
 # ---------------------------------------------------------------------------
 
-OK, EMPTY, UNREADABLE = "ok", "empty", "unreadable"
+OK, EMPTY, UNREADABLE, RECOVERED = "ok", "empty", "unreadable", "recovered"
 
 
 @dataclass(slots=True)
@@ -82,6 +82,11 @@ class ChatFacts:
     blocks: list[bytes] = field(default_factory=list)
     digest: str = ""
     member: str = ""
+    gap_candidate: str = ""  # unapproved only, never cached
+
+    @property
+    def readable(self) -> bool:
+        return self.state in (OK, RECOVERED)
 
 
 class BatchPlanner:
@@ -178,6 +183,36 @@ def raw_group_key(raw: RawConversation, ref: NativeChatRef) -> str:
     return hint or str(ref.locator).strip("/").split("/", 1)[0]
 
 
+def read_records(
+    adapter: Any, snap: Snapshot, ref: NativeChatRef, config: AitopsyConfig,
+    facts: ChatFacts | None = None,
+) -> tuple[list[dict[str, Any]], int] | None:
+    """Apply the same checks to both the strict and full views of a chat."""
+    from aitopsy.transcripts_recovery import codex_gap
+
+    try:
+        records = list(adapter.read_chat(snap, ref))
+        bad = [i for i, r in enumerate(records)
+               if isinstance(r.get("meta"), Mapping) and r["meta"].get("unparseable")]
+        if not bad:
+            return records, 0
+        if len(bad) != 1 or not 0 < bad[0] < len(records) - 1:
+            return None
+        gap = codex_gap(adapter, snap, ref, records[bad[0]])
+        if not gap:
+            return None
+        key, line = gap
+        if key not in config.transcripts.recover_codex_gaps:
+            if facts is not None:
+                facts.gap_candidate = key
+            return None
+        # Retain the unparseable observation for digest comparison. raw_conversation
+        # omits it from turns, just as it does for the other non-text observations.
+        return records, line
+    except (AitopsyError, OSError, ValueError, KeyError, RecursionError):
+        return None
+
+
 def decode_chat(
     adapter: Any,
     adapter_id: str,
@@ -206,12 +241,10 @@ def decode_chat(
 
     facts = ChatFacts(str(ref.native_id), str(ref.locator), ref.title, ref.project_hint,
                       member=member)
-    try:
-        records = list(adapter.read_chat(snap, ref))
-    except (AitopsyError, OSError, ValueError, KeyError):
+    observed = read_records(adapter, snap, ref, config, facts)
+    if observed is None:
         return facts, None
-    if any(isinstance(r.get("meta"), Mapping) and r["meta"].get("unparseable") for r in records):
-        return facts, None
+    records, gap_line = observed
     is_refused = (
         isolated == "hidden"
         and strict_digests is not None
@@ -233,7 +266,11 @@ def decode_chat(
     if not raw.turns:
         facts.state = EMPTY
         return facts, None
-    facts.state = OK
+    if gap_line:
+        first = raw.turns[0]
+        marked = replace(first, transport={**first.transport, "codex_gap_line": gap_line})
+        raw = replace(raw, turns=(marked, *raw.turns[1:]))
+    facts.state = RECOVERED if gap_line else OK
     facts.obs = BackstopTracker.extract_observations([raw])
     facts.blocks = BackstopTracker.block_digests(raw)
     facts.gkey = raw_group_key(raw, ref)

@@ -213,6 +213,8 @@ class Summary:
     empty: int = 0
     prompt_logs: int = 0
     unreadable: int = 0
+    recovered_codex_gaps: int = 0
+    codex_gap_candidates: list[str] = field(default_factory=list)
     opaque_skipped: int = 0
     undated: int = 0
     issues: list[str] = field(default_factory=list)
@@ -1260,6 +1262,14 @@ def _build(
             detail=detail,
             session_hashes=sid_hashes,
         )
+        for raw in item.raws:
+            if raw.store_kind == "codex" and raw.turns:
+                line = raw.turns[0].transport.get("codex_gap_line")
+                if line:
+                    body_text = (
+                        f"> Partial recovery. An interrupted Codex response on source line "
+                        f"{line} is missing.\n\n" + body_text
+                    )
         raw_proj = conv.label.project_id or "unknown"
         raw_cid = conv.conv_id
         if is_open:
@@ -1843,7 +1853,14 @@ def _collect(
     from aitopsy.pipeline import links as plinks
     from aitopsy.pipeline.ingest import discovery_roots
     from aitopsy.sources import discover_all
-    from aitopsy.transcripts_parallel import BatchPlanner, ChatFacts, decode_chat, load_raws
+    from aitopsy.transcripts_parallel import (
+        RECOVERED,
+        BatchPlanner,
+        ChatFacts,
+        decode_chat,
+        load_raws,
+        read_records,
+    )
 
     adapters = {k: v for k, v in discover_all().items() if k in sources}
     found = discovery_roots(config, roots)
@@ -1902,15 +1919,6 @@ def _collect(
             summary.issues.append(f"{cand.adapter_id}: snapshot failed ({type(exc).__name__})")
             return None
 
-    def records_of(adapter: Any, snap: Any, ref: Any) -> list[dict[str, Any]] | None:
-        try:
-            recs = list(adapter.read_chat(snap, ref))
-        except (AitopsyError, OSError, ValueError, KeyError):
-            return None
-        if any(isinstance(r.get("meta"), Mapping) and r["meta"].get("unparseable") for r in recs):
-            return None
-        return recs
-
     def strict_for(cand: Any, adapter: Any, rels: Sequence[str] | None = None,
                    ) -> dict[str, str] | None:
         """What each chat reads as with the exclusions in force (``None``: as read).
@@ -1938,9 +1946,9 @@ def _collect(
                 for ref in refs:
                     if str(ref.native_id).startswith("history:"):
                         continue
-                    records = records_of(adapter, snap, ref)
-                    if records is not None:
-                        digests[str(ref.native_id)] = digest_records(records, ref)
+                    observed = read_records(adapter, snap, ref, config)
+                    if observed is not None:
+                        digests[str(ref.native_id)] = digest_records(observed[0], ref)
         finally:
             if hasattr(adapter, "close_snapshot_cache"):
                 adapter.close_snapshot_cache()
@@ -2224,11 +2232,13 @@ def _collect(
                     )
             entry.chats.append(facts)
             if facts.state == "unreadable":
+                if facts.gap_candidate:
+                    summary.codex_gap_candidates.append(facts.gap_candidate)
                 summary.unreadable += 1
                 summary.complete = False
                 summary.issues.append(f"{aid}: unreadable chat record")
                 continue
-            if facts.state != "ok":
+            if not facts.readable:
                 continue
             if raw is not None:
                 open_raws[pos] = raw
@@ -2306,18 +2316,20 @@ def _collect(
                         wrapper_links.append(((entry.adapter_id, src), dst))
                 planner = BatchPlanner()
                 for pos, f in enumerate(entry.chats):
-                    if f.state == "ok" and (done := planner.add(pos, f.gkey, f.rbytes)):
+                    if f.readable and (done := planner.add(pos, f.gkey, f.rbytes)):
                         batches.append(_Batch(entry, rank, done))
                 batches.extend(_Batch(entry, rank, grp) for grp in planner.finish())
             for f in entry.chats:
-                if f.state == "ok":
+                if f.readable:
                     summary.read += 1
+                    if f.state == RECOVERED:
+                        summary.recovered_codex_gaps += 1
                 elif f.state == "empty":
                     summary.empty += 1
         # Every chat observed in store and manifest order, as a full read observes them.
         for entry in stores:
             for f in entry.chats:
-                if f.state == "ok":
+                if f.readable:
                     backstop.replay_observations(f.obs)
         injected, repeated = backstop.hashes(), backstop.repeated()
         refused = frozenset(f.conv_id for e in stores for f in e.chats if f.refused)
@@ -2772,6 +2784,7 @@ def _rules_blob(
         "isolated": policy.isolated,
         "unknown_workspace": policy.unknown_workspace,
         "unknown_model": policy.unknown_model,
+        "recover_codex_gaps": sorted(config.transcripts.recover_codex_gaps),
         "tool_paths": policy.tool_paths,
         "rules_patterns": list(rules.patterns),
         "rules_models": list(rules.models),
@@ -3541,6 +3554,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
         "not_written": dict(sorted(summary.excluded.items())),
         "duplicates": summary.duplicates, "empty": summary.empty,
         "prompt_logs_skipped": summary.prompt_logs, "unreadable": summary.unreadable,
+        "recovered_codex_gaps": summary.recovered_codex_gaps,
         "opaque_skipped": summary.opaque_skipped,
         "undated": summary.undated, "days": days,
         "hide_patterns": len(rules.patterns), "local_model_patterns": len(rules.models),
@@ -3553,6 +3567,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
     }
     if explain:
         result["explain"] = explain_rows
+        result["codex_gap_candidates"] = summary.codex_gap_candidates
     if run_cache is not None:
         result["incremental"] = {
             "warm": bool(run_cache.prior),

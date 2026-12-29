@@ -133,6 +133,7 @@ def _export_summary(machine: str, result: dict[str, Any]) -> dict[str, Any]:
         "complete": result.get("complete") if isinstance(result.get("complete"), bool) else None,
         "open_frozen": result.get("open_frozen") is True,
         "unreadable": _safe_int(result.get("unreadable")),
+        "recovered_codex_gaps": _safe_int(result.get("recovered_codex_gaps")),
         "conversations": counts("conversations", (tr.OPEN, tr.HIDDEN)),
         "hidden": counts("hidden", (
             tr.H_MODEL, tr.H_NO_MODEL, tr.H_MARKER, tr.H_LIST, tr.H_ISOLATED,

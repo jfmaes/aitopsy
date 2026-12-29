@@ -215,6 +215,33 @@ a time writes a machine's folders; a second one started meanwhile stops with an 
 `MACHINE` has to be a plain name. The copies made to read the stores live in a private
 temporary folder and are deleted when the run ends (`scratch_removed`).
 
+## Recovering interrupted Codex responses
+
+The default export freezes new open publication on a broken record. For a known
+interrupted write, run the usual export with `--explain --json`. Aitopsy returns
+`data.codex_gap_candidates` for a narrow case in a plain Codex JSONL file. One
+interior response must be cut off at a 4 KiB boundary, followed immediately by
+a new task that reuses its ordinal. The shape alone cannot authorize recovery.
+
+Check the interruption and look for intact copies first. A missing fragment
+could have contained information relevant to privacy. Only accept a fingerprint
+after reviewing that risk. To distinguish multiple candidates, use a separate
+temporary output folder and limit discovery to the relevant source with `--root`.
+Do not run a reduced set of sources against the regular mirror.
+
+Pass `--recover-codex-gap SHA256` for each reviewed fingerprint, or list the digests
+in `[transcripts].recover_codex_gaps` for scheduled exports. Each approval binds
+the store, session, member, byte offsets and original bytes through the resume
+event. Later appends are read normally. A changed prefix, another read error,
+or removing the approval freezes new open publication again while the error remains.
+
+Aitopsy labels the missing response in Markdown and counts it in
+`recovered_codex_gaps`. It never invents a turn or changes the source file.
+Intact messages follow the same workspace, model, privacy and masking rules as
+the rest of the mirror. Codex thread history can supply additional messages
+under its own source attribution. Both copies participate in the usual linked
+conversation checks.
+
 ## Known limits
 
 Three independent reviews found and closed many ways for a hidden or isolated conversation

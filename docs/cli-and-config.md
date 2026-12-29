@@ -545,8 +545,9 @@ expect `additions` `0`. See [carrying withdrawals](carry-withdrawals.md).
 ```text
 aitopsy transcripts --out DIR [--hide-list FILE] [--root DIR]... [--tz ZONE] [--machine NAME]
                     [--source NAME]... [--isolated {skip,hidden,open}]
-                    [--unknown-workspace {skip,hidden,open}] [--unknown-model {hidden,open}] [--tool-paths {skip,hidden,open}]
-                    [--detail {prose,full}] [--json]
+                    [--unknown-workspace {skip,hidden,open}] [--unknown-model {hidden,open}]
+                    [--recover-codex-gap SHA256]... [--tool-paths {skip,hidden,open}]
+                    [--detail {prose,full}] [--explain] [--force] [--json]
 ```
 
 Writes every admitted conversation from the selected `--source` adapters (default: all 15
@@ -589,6 +590,11 @@ or tool path. Explicit restrictions propagate to linked copies, forks and subage
 A missing workspace alone does not affect a sibling with a known workspace. Any `open/` masking failure moves the full conversation (and its
 copies/forks) to `hidden/` across both Markdown and `telemetry.sqlite`. See
 [transcripts.md](transcripts.md).
+
+For an interrupted Codex response, `--explain --json` returns eligible fingerprints in
+`data.codex_gap_candidates`. Review the interruption before accepting a fingerprint.
+Repeat `--recover-codex-gap SHA256` for each verified gap. The command-line list replaces
+the configured list for that run. See [recovering interrupted Codex responses](transcripts.md#recovering-interrupted-codex-responses).
 
 ### `transcripts-mcp`
 
@@ -1131,6 +1137,7 @@ re-checks bucket eligibility (`route.bucket_not_eligible`), lane
 | `isolated` | str | `"skip"` | `skip`, `hidden`, `open`. Policy for excluded/restricted workspaces and project keys (overridden by `--isolated`). When `"skip"`, excluded stores/folders remain unread. |
 | `unknown_workspace` | str? | unset | `skip`, `hidden`, `open`. Policy for chats with no workspace on record (e.g. web exports); inherits effective `isolated` when unset (overridden by `--unknown-workspace`). |
 | `unknown_model` | str? | unset | `hidden` or `open` for replies with no recorded model in local-capable stores. Defaults to hidden unless the effective isolation mode is open. Override with `--unknown-model`. |
+| `recover_codex_gaps` | list[str] | `[]` | Reviewed SHA-256 fingerprints of interrupted Codex responses. Preserves routing and the original files. |
 | `tool_paths` | str? | unset | `skip`, `hidden`, `open`. Policy for ordinary-workspace chats whose tool calls touched an excluded or restricted path; inherits effective `isolated` when unset (overridden by `--tool-paths`). |
 | `detail` | str | `"prose"` | `prose`, `full`. Default detail level for `aitopsy transcripts` (overridden by `--detail`). |
 | `out` | str? | unset | Default mirror directory used by `aitopsy hook mirror` when `--out` is omitted. |

@@ -153,11 +153,18 @@ def run_changes(args: Any, ctx: Any) -> dict[str, Any]:
 
 def run_transcripts(args: Any, ctx: Any) -> dict[str, Any]:
     """``aitopsy transcripts`` (lazy: the source readers load only when it runs)."""
+    from dataclasses import replace
     from pathlib import Path
 
     from aitopsy.commands.ux_cmd import prompt_detail_mode
+    from aitopsy.config import validate_codex_gaps
     from aitopsy.transcripts import SOURCES, export_transcripts
 
+    config = ctx.config
+    gaps = getattr(args, "recover_codex_gaps", None)
+    if gaps is not None:
+        validate_codex_gaps(gaps)
+        config = replace(config, transcripts=replace(config.transcripts, recover_codex_gaps=gaps))
     roots = getattr(args, "roots", None)
     hide = getattr(args, "hide_list", None)
     srcs = getattr(args, "sources", None)
@@ -168,7 +175,7 @@ def run_transcripts(args: Any, ctx: Any) -> dict[str, Any]:
             default=ctx.config.transcripts.detail,
         )
     return export_transcripts(
-        ctx.config, Path(args.out), roots=[Path(r) for r in roots] if roots else None,
+        config, Path(args.out), roots=[Path(r) for r in roots] if roots else None,
         hide_list=Path(hide) if hide else None,
         time_zone=getattr(args, "time_zone", None), machine=getattr(args, "machine", None),
         sources=tuple(srcs) if srcs else SOURCES,

@@ -482,6 +482,9 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
                  help="replies without model metadata in local-capable stores "
                       "(default: [transcripts].unknown_model or the effective isolation "
                       "mode, with skip treated as hidden). Other privacy rules still apply"),
+            _opt("--recover-codex-gap", dest="recover_codex_gaps", action="append",
+                 metavar="SHA256", help="accept a specific interrupted Codex response from "
+                 "--explain (repeatable, replaces [transcripts].recover_codex_gaps)"),
             _opt("--tool-paths", dest="tool_paths",
                  choices=("skip", "hidden", "open"), default=None,
                  help="ordinary-workspace conversations whose tool calls touched an "

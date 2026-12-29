@@ -47,7 +47,7 @@
         "pin-runs": { "const": "pin-runs [--run ID]... [--dry-run]" },
         "federate-specs": { "const": "federate-specs [--manifest PATH] [--only DOC_KEY]... [--dry-run] [--purge-missing]" },
         "carry-withdrawals": { "const": "carry-withdrawals --from-state DIR [--commit]  (--commit needs an explicit --state-dir)" },
-        "transcripts": { "const": "transcripts --out DIR [--hide-list FILE] [--root DIR]... [--tz ZONE] [--machine NAME] [--source NAME]... [--isolated {skip,hidden,open}] [--unknown-workspace {skip,hidden,open}] [--unknown-model {hidden,open}] [--tool-paths {skip,hidden,open}] [--detail {prose,full}] [--explain] [--force]" },
+        "transcripts": { "const": "transcripts --out DIR [--hide-list FILE] [--root DIR]... [--tz ZONE] [--machine NAME] [--source NAME]... [--isolated {skip,hidden,open}] [--unknown-workspace {skip,hidden,open}] [--unknown-model {hidden,open}] [--recover-codex-gap SHA256]... [--tool-paths {skip,hidden,open}] [--detail {prose,full}] [--explain] [--force]" },
         "transcripts-mcp": { "const": "transcripts-mcp --root DIR [--host HOST] [--port PORT] [--cf-access-config FILE] [--allowed-host HOST]... [--stdio] [--allow-unauthenticated-loopback]" },
         "server": { "const": "server [--lane {open,private}] [--root DIR] [--host HOST] [--port PORT] [--token-env ENV] [--cf-access-config FILE] [--allowed-host HOST]... [--allow-mcp-ingest] [--allow-cf-mcp-ingest] [--allow-unauthenticated-loopback]" },
         "push": { "const": "push --root DIR [--lane {open,private}] [--backend {aitopsy_server,s3,azure_blob}] [--endpoint URL] [--bucket NAME] [--prefix PREFIX] [--token-env ENV] [--machine NAME] [--withdraw] [--allow-isolated-open] [--dry-run]" },

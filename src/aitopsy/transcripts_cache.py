@@ -208,7 +208,7 @@ class TranscriptCache:
         """Track a frozen run too, without making its incomplete cache reusable."""
         status = {k: result[k] for k in (
             "detail", "time_zone", "complete", "open_frozen", "unreadable", "hidden", "not_written",
-            "conversations",
+            "conversations", "recovered_codex_gaps",
         )}
         status["stores_by_harness"] = Counter(st.adapter_id for st in stores)
         with contextlib.suppress(sqlite3.Error):

@@ -189,6 +189,7 @@ class TranscriptsConfig:
     local_models: list[str] = field(default_factory=list)
     hide: list[str] = field(default_factory=list)
     private_sources: list[str] = field(default_factory=list)
+    recover_codex_gaps: list[str] = field(default_factory=list)
     # Whether to scrub secrets/hosts in local-only ``hidden/`` transcripts (default: true).
     # Set to false to preserve raw passwords/tokens/IPs in private local stores.
     scrub_hidden: bool = True
@@ -381,8 +382,18 @@ def _validate_privacy_buckets(privacy: PrivacyConfig) -> None:
             )
 
 
+def validate_codex_gaps(keys: list[str]) -> None:
+    if not keys:
+        return
+    from aitopsy.snapshot._common import is_sha256
+
+    if not all(is_sha256(key) for key in keys):
+        raise ConfigError("transcripts.recover_codex_gaps requires lowercase SHA-256 digests")
+
+
 def _validate_cross_field(cfg: AitopsyConfig) -> None:
     _validate_privacy_buckets(cfg.privacy)
+    validate_codex_gaps(cfg.transcripts.recover_codex_gaps)
     if cfg.privacy.default_lane == "cloud" and not cfg.privacy.allow_cloud_egress:
         raise ConfigError(
             "privacy.default_lane = 'cloud' requires privacy.allow_cloud_egress = true",
