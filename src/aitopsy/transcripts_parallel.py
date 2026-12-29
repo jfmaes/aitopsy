@@ -237,7 +237,7 @@ def decode_chat(
     """
     from aitopsy.pipeline import ingest_helpers as ihelp
     from aitopsy.pipeline.ingest import _conv_id
-    from aitopsy.transcripts import SHELL_MAX_CHARS
+    from aitopsy.transcripts import SHELL_MAX_CHARS, _plain_drive_path
 
     facts = ChatFacts(str(ref.native_id), str(ref.locator), ref.title, ref.project_hint,
                       member=member)
@@ -263,10 +263,12 @@ def decode_chat(
         return facts, None
     facts.conv_id = raw.conv_id
     facts.refused = is_refused
+    if adapter_id == "codex" and raw.cwd and (plain := _plain_drive_path(raw.cwd)) != raw.cwd:
+        raw = replace(raw, cwd=plain)
     if adapter_id == "codex" and cand.kind == "dir":
         # Retain exactly one observed workspace for matching thread history.
         # An empty hint vetoes a match, including one offered by the state index.
-        paths = set(trusted_workspaces(raw))
+        paths = {_plain_drive_path(path) for path in trusted_workspaces(raw)}
         facts.project_hint = next(iter(paths)) if len(paths) == 1 else "" if paths else None
     if not raw.turns:
         facts.state = EMPTY

@@ -414,11 +414,23 @@ def _visible(event: CanonicalEvent) -> bool:
 
 
 # -- where a conversation ran ----------------------------------------------------------
+def _plain_drive_path(path: str) -> str:
+    """Codex state indexes can spell an ordinary drive path with a Win32 prefix.
+
+    Never turn UNC, device paths or relative names into local drive paths.
+    """
+    if path.startswith("\\\\?\\") and re.match(r"^[A-Za-z]:\\", path[4:]):
+        return path[4:]
+    return path
+
+
 def path_forms(path: str) -> list[str]:
     """The spellings one location can be matched in: as written, with single forward
     slashes, as a WSL mount and as the drive path of that mount, absolute and not."""
     text = path.strip().replace("\\\\", "\\")
     seeds = [text]
+    if (drive := _plain_drive_path(path)) != path:
+        seeds.append(drive)
     if "<USER_HOME>" in text:
         home_str = os.path.expanduser("~")
         seeds.append(text.replace("<USER_HOME>", home_str))
@@ -453,7 +465,7 @@ _SAFE_SSH_NAMES = frozenset({"known_hosts", "known_hosts.old", "config"})
 
 def _candidate_os_paths(workspace: str) -> list[Path]:
     """Convert an absolute POSIX/Windows/WSL workspace string into host-OS ``Path`` candidates."""
-    text = workspace.strip().replace("\\\\", "\\")
+    text = _plain_drive_path(workspace).strip().replace("\\\\", "\\")
     if not text:
         return []
     out: list[Path] = []
@@ -1688,7 +1700,7 @@ def _codex_history_workspaces(stores: Sequence[StoreEntry]) -> dict[str, str]:
     from aitopsy.pipeline.codex_binding import chat_kind
     from aitopsy.sources._util import local_workspace_path
 
-    claims: dict[tuple[Path, str], set[str | None]] = {}
+    claims: dict[tuple[Path, str], dict[str | None, str | None]] = {}
     history: dict[str, tuple[Path, str]] = {}
     for store in stores:
         if store.adapter_id != "codex":
@@ -1704,9 +1716,11 @@ def _codex_history_workspaces(stores: Sequence[StoreEntry]) -> dict[str, str]:
                 history[chat.conv_id] = key
             elif kind in ("rollout", "index") and chat.project_hint is not None:
                 path = None if chat.refused else local_workspace_path(chat.project_hint)
-                claims.setdefault(key, set()).add(path)
+                identity = normalize_workspace_path(path) if path else None
+                claims.setdefault(key, {}).setdefault(identity, path if identity else None)
     return {cid: path for cid, key in history.items()
-            if (paths := claims.get(key)) and len(paths) == 1 and (path := next(iter(paths)))}
+            if (paths := claims.get(key)) and len(paths) == 1
+            and (path := next(iter(paths.values())))}
 
 
 def _batch_key(store: StoreEntry, members: Sequence[int], backstop: BackstopTracker,
@@ -2134,6 +2148,7 @@ def _collect(
                 # index rows so two conflicting paths never become a first-row win.
                 for sid, cwd, _origin in adapter.thread_facts(snap):
                     if cwd:
+                        cwd = _plain_drive_path(cwd)
                         key = f"thread:{sid}"
                         if index_hints.setdefault(key, cwd) != cwd:
                             index_hints[key] = ""

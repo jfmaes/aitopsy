@@ -17,7 +17,12 @@ from test_transcripts_incremental import (
 )
 
 from aitopsy.telemetry import query_telemetry_events
-from aitopsy.transcripts import export_transcripts
+from aitopsy.transcripts import (
+    _candidate_os_paths,
+    _plain_drive_path,
+    export_transcripts,
+    path_forms,
+)
 
 
 def test_recovered_rollout_and_history_follow_the_same_marker(tmp_path: Path) -> None:
@@ -126,3 +131,33 @@ def test_history_rejects_conflicting_index_and_unrelated_profile(tmp_path: Path)
                            sources=("codex",), cache_dir=cache)
     assert r["hidden"] == {"unknown_workspace": 1}
     assert r["conversations"] == {"open": 1, "hidden": 1}
+
+
+@pytest.mark.parametrize("index_only", [True, False])
+def test_extended_windows_drive_uses_the_same_project_and_restrictions(
+    tmp_path: Path, index_only: bool,
+) -> None:
+    home, out, cache = tmp_path / "home", tmp_path / "out", tmp_path / "cache"
+    sid, ws = _sid(7), r"C:\Example\Garden"
+    extended = r"\\?\C:\Example\Garden"
+    assert _candidate_os_paths(extended) == _candidate_os_paths(ws)
+    assert "/mnt/c/example/garden" in path_forms(extended)
+    if not index_only:
+        _codex(home, Path("c:/example/garden"), sid, _talk(7))
+    history_db(home / ".codex" / HISTORY_DB, {sid: [(5, agent("extra", "Iris note."))]})
+    index_db(home / ".codex" / INDEX_DB, [(sid, "", extended, "cli")])
+    cfg = _cfg(unknown_workspace="open", unknown_model="open")
+    assert _run(home, out, cache, cfg)["resolved_history_workspaces"] == 1
+    result = query_telemetry_events(out / "open", query="Iris", project="garden",
+                                    include_delegated=True)
+    assert result["total_matches"] == 1
+    cfg.sources.exclude = [ws]
+    restricted = _run(home, out, cache, cfg)
+    assert restricted["hidden"] == {"isolated": 1 if index_only else 2}
+    assert not _md(out / "open")
+
+
+@pytest.mark.parametrize("path", [r"\\?\UNC\server\folder", r"\\.\C:\dev", r"\\?\C:relative",
+                                  r"\\?\Volume{abcd}\folder", r"\\?\GLOBALROOT\Device\test"])
+def test_non_drive_names_are_not_rewritten(path: str) -> None:
+    assert _plain_drive_path(path) == path
