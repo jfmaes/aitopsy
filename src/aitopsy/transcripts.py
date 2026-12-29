@@ -2068,6 +2068,12 @@ def _collect(
                                                                        cand.kind):
             old = None
         member_mode = run_cache is not None and adapter.supports_member_mode(cand)
+        # A Codex rollout comes entirely from its own member. Apply the strict
+        # walk's path checks to that frozen member, not the digest of a second
+        # live snapshot: an intervening append is not a source exclusion.
+        check_rollout = aid == "codex" and cand.kind == "dir" and isolated == "hidden"
+        admit = path_filter.member_admitter(cand.path) if check_rollout else None
+        store_allowed = not check_rollout or path_filter.allows(cand.path)
         entry = StoreEntry(cand.store_id, aid, cand.path, cand.kind,
                            "member" if member_mode else "whole", None)
         snap: Any = None
@@ -2083,7 +2089,7 @@ def _collect(
                     run_cache.stores_reused += 1
                 return old  # unchanged: nothing is read
             entry.sig = sig
-            strict_map = strict_for(cand, adapter)
+            strict_map = None if check_rollout else strict_for(cand, adapter)
             taken = snapshot(cand, adapter, "all")
             if taken is None:
                 return None
@@ -2134,7 +2140,7 @@ def _collect(
             fresh_refs: dict[str, list[Any]] = {}
             strict_map: dict[str, str] | None = None
             if changed:
-                strict_map = strict_for(cand, adapter, changed)
+                strict_map = None if check_rollout else strict_for(cand, adapter, changed)
                 taken = snapshot(cand, adapter, "all", changed)
                 if taken is None:
                     return None
@@ -2230,6 +2236,13 @@ def _collect(
                         detail=detail, has_filters=has_filters, strict_digests=strict_map,
                         want_digest=want_digest, member=member,
                     )
+            if check_rollout:
+                parts = facts.locator.split("/")
+                facts.refused = not store_allowed or (
+                    admit is not None and any(
+                        not admit("/".join(parts[:n])) for n in range(1, len(parts) + 1)
+                    )
+                )
             entry.chats.append(facts)
             if facts.state == "unreadable":
                 if facts.gap_candidate:

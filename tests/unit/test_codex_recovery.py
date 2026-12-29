@@ -133,3 +133,54 @@ def test_recovery_cli_and_local_model(tmp_path: Path) -> None:
     result = invoke("--recover-codex-gap", key)
     assert result["complete"] and result["hidden"] == {"local_model": 1}
     assert invoke()["open_frozen"]
+
+
+def test_live_append_cannot_hide_a_recovered_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_transcripts_incremental import _append, _codex_rows
+
+    home, out, cache = tmp_path / "home", tmp_path / "out", tmp_path / "cache"
+    repaired = _interrupted(home)
+    shared = "An assistant reply shared by a fork. " * 7
+    _append(repaired, _codex_rows(_sid(7), home / "app", [("assistant", shared)], 5))
+    cfg = _cfg(unknown_workspace="open", unknown_model="open",
+               sources={"exclude": [str(tmp_path / "unrelated")]})
+    key, = _run(home, out, cache, cfg, explain=True)["codex_gap_candidates"]
+    cfg.transcripts.recover_codex_gaps = [key]
+    path = _codex(home, home / "app", _sid(8), [*_talk(8), ("assistant", shared)])
+    freeze = CodexAdapter.freeze_members
+    captures = []
+
+    def append_after_freeze(self, spec, rels):
+        snapshot = freeze(self, spec, rels)
+        captures.append(snapshot.snapshot_id)
+        if len(captures) == 1:
+            _append(path, _codex_rows(_sid(8), home / "app", [("user", "new request")], 4))
+        return snapshot
+
+    monkeypatch.setattr(CodexAdapter, "freeze_members", append_after_freeze)
+    result = _run(home, out, cache, cfg)
+    assert result["complete"] and result["conversations"] == {"open": 2, "hidden": 0}
+    assert len(captures) == 1
+    assert b"new request" not in b"".join(_md(out / "open").values())
+    assert _run(home, out, cache, cfg)["complete"]
+    assert b"new request" in b"".join(_md(out / "open").values())
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("scope", ["file", "ancestor", "store"])
+def test_explicit_rollout_exclusions_still_hide_recovered_turns(
+    tmp_path: Path, scope: str, cached: bool,
+) -> None:
+    home, out = tmp_path / "home", tmp_path / "out"
+    cache = tmp_path / "cache" if cached else None
+    path = _interrupted(home)
+    target = {"file": path, "ancestor": path.parent.parent, "store": home / ".codex" / "sessions"}
+    cfg = _cfg(unknown_model="open", unknown_workspace="open",
+               sources={"exclude": [str(target[scope])]})
+    key, = _run(home, out, cache, cfg, explain=True)["codex_gap_candidates"]
+    cfg.transcripts.recover_codex_gaps = [key]
+    result = _run(home, out, cache, cfg)
+    assert result["complete"] and result["hidden"] == {"isolated": 1}
+    assert not _md(out / "open")
