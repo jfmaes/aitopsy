@@ -89,8 +89,19 @@ set `isolated = "hidden"`, `unknown_workspace = "open"` and `unknown_model = "op
 A missing model can be local. Review this choice before enabling open sync.
 Pushing an open category requires `--allow-isolated-open`.
 
-`aitopsy status --json` shows counts by reason in `last_exports`. If `open_frozen`
-is true, the export was incomplete. Its open candidates were not published.
+`aitopsy status --json` shows counts by reason in `last_exports`. A `stale` flag
+marks the previous counts during a refresh or after an interruption. If
+`open_frozen` is true, the export was incomplete. Its open candidates were not
+published. `pending_codex_gaps` counts interruptions eligible for review, and
+`recovered_codex_gaps` counts approved gaps actually encountered.
+
+Codex thread history can inherit a workspace from a rollout or state index in
+the same profile with the exact same thread ID. Only a single, unambiguous
+absolute workspace qualifies. The mirror applies the usual privacy checks
+before publication, including relative tool paths and project markers.
+Conflicting claims leave the workspace unknown. Shared replies, parent threads
+and paths in message text never establish a workspace. The
+`resolved_history_workspaces` count includes these matches across both lanes.
 Codex compressed rollouts (`.jsonl.zst`) use Python 3.14+ or the optional
 `aitopsy[zstd]` extra on earlier Python versions. The decoder streams each archive
 with a 64 MiB window limit and a 4 GiB limit on expanded bytes. Codex tool results

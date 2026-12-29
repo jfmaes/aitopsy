@@ -94,6 +94,11 @@ def read_export_status(path: Path) -> dict[str, Any] | None:
                 status = json.loads(meta["export_status"])
                 if isinstance(status, dict) and status.get("complete") is valid:
                     return status
+                if (meta.get("valid") == "0" and isinstance(status, dict)
+                        and status.get("complete") is True):
+                    # The cache is unusable, but the previous counts are still
+                    # useful while refreshing or after an interruption.
+                    return {**status, "stale": True}
             elif valid:  # Older caches embed the result in a much larger signature.
                 row = conn.execute(
                     "SELECT json_extract(value, '$.result') FROM meta WHERE key = 'fast_sig'"
@@ -208,7 +213,8 @@ class TranscriptCache:
         """Track a frozen run too, without making its incomplete cache reusable."""
         status = {k: result[k] for k in (
             "detail", "time_zone", "complete", "open_frozen", "unreadable", "hidden", "not_written",
-            "conversations", "recovered_codex_gaps",
+            "conversations", "recovered_codex_gaps", "pending_codex_gaps",
+            "resolved_history_workspaces",
         )}
         status["stores_by_harness"] = Counter(st.adapter_id for st in stores)
         with contextlib.suppress(sqlite3.Error):

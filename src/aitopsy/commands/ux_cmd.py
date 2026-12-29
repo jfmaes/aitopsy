@@ -134,6 +134,9 @@ def _export_summary(machine: str, result: dict[str, Any]) -> dict[str, Any]:
         "open_frozen": result.get("open_frozen") is True,
         "unreadable": _safe_int(result.get("unreadable")),
         "recovered_codex_gaps": _safe_int(result.get("recovered_codex_gaps")),
+        "pending_codex_gaps": _safe_int(result.get("pending_codex_gaps")),
+        "resolved_history_workspaces": _safe_int(result.get("resolved_history_workspaces")),
+        **({"stale": True} if result.get("stale") is True else {}),
         "conversations": counts("conversations", (tr.OPEN, tr.HIDDEN)),
         "hidden": counts("hidden", (
             tr.H_MODEL, tr.H_NO_MODEL, tr.H_MARKER, tr.H_LIST, tr.H_ISOLATED,
@@ -420,11 +423,21 @@ def run_status(args: Any, ctx: Any) -> dict[str, Any]:
             "Review these settings before enabling MCP or running `aitopsy push --lane open`."
         )
     for export in last_exports:
+        if export.get("stale"):
+            warnings.append(
+                f"STALE: {export['machine']} shows previous export counts. "
+                "A newer export is running or was interrupted."
+            )
         if export["open_frozen"]:
             warnings.append(
                 f"OPEN FROZEN: incomplete export on {export['machine']} "
                 f"({export['unreadable']} unreadable chats). No new open chats were published."
             )
+            if export["pending_codex_gaps"]:
+                warnings.append(
+                    f"{export['pending_codex_gaps']} interrupted Codex response(s) can be "
+                    "reviewed. Run the same export with --explain --json to inspect candidates."
+                )
 
     from aitopsy.commands.hook_cmd import read_hook_sync_state
 

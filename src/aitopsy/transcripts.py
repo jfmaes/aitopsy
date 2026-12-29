@@ -214,6 +214,7 @@ class Summary:
     prompt_logs: int = 0
     unreadable: int = 0
     recovered_codex_gaps: int = 0
+    resolved_history_workspaces: int = 0
     codex_gap_candidates: list[str] = field(default_factory=list)
     opaque_skipped: int = 0
     undated: int = 0
@@ -1678,13 +1679,45 @@ class _RunCache:
     members_read: int = 0
 
 
-def _batch_key(store: StoreEntry, members: Sequence[int], backstop: BackstopTracker) -> str:
+def _codex_history_workspaces(stores: Sequence[StoreEntry]) -> dict[str, str]:
+    """Resolve thread history by exact session ID within one Codex profile.
+
+    Never infer a workspace from a shared reply, parent, file name in prose or
+    command directory. Conflicting or excluded evidence cannot supply a binding.
+    """
+    from aitopsy.pipeline.codex_binding import chat_kind
+    from aitopsy.sources._util import local_workspace_path
+
+    claims: dict[tuple[Path, str], set[str | None]] = {}
+    history: dict[str, tuple[Path, str]] = {}
+    for store in stores:
+        if store.adapter_id != "codex":
+            continue
+        profile = Path(store.path).parent
+        for chat in store.chats:
+            kind = chat_kind(chat.native_id, chat.locator)
+            sid = chat.native_id.removeprefix("thread:") if kind == "index" else chat.native_id
+            if not sid:
+                continue
+            key = (profile, sid)
+            if kind == "history" and chat.readable:
+                history[chat.conv_id] = key
+            elif kind in ("rollout", "index") and chat.project_hint is not None:
+                path = None if chat.refused else local_workspace_path(chat.project_hint)
+                claims.setdefault(key, set()).add(path)
+    return {cid: path for cid, key in history.items()
+            if (paths := claims.get(key)) and len(paths) == 1 and (path := next(iter(paths)))}
+
+
+def _batch_key(store: StoreEntry, members: Sequence[int], backstop: BackstopTracker,
+               bindings: Mapping[str, str]) -> str:
     """Digest of everything normalizing a batch reads: its raw chats in order, whether
     the exclusions refuse each, and the backstop class of their user blocks."""
     rows = []
     for pos in members:
         f = store.chats[pos]
-        rows.append([f.conv_id, f.digest, f.refused, backstop.signature_of(f.blocks)])
+        rows.append([f.conv_id, f.digest, f.refused, backstop.signature_of(f.blocks),
+                     bindings.get(f.conv_id)])
     blob = json.dumps([store.store_id, rows], separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -1857,6 +1890,7 @@ def _collect(
         RECOVERED,
         BatchPlanner,
         ChatFacts,
+        bind_history,
         decode_chat,
         load_raws,
         read_records,
@@ -2080,6 +2114,7 @@ def _collect(
         todo: list[tuple[int, Any, str]] = []  # (position, ref, member) to decode
         plan: list[tuple[Any, ChatFacts | None, str]] = []  # (ref, cached facts, member)
         edges: list[list[str]] = []
+        index_hints: dict[str, str] = {}
         if not member_mode:
             sig = _store_sig(cand, adapter) if run_cache is not None else None
             if old is not None and old.mode == "whole" and old.sig is not None \
@@ -2094,6 +2129,14 @@ def _collect(
             if taken is None:
                 return None
             snap, manifest = taken
+            if aid == "codex" and cand.kind == "sqlite":
+                # Even a titleless row can identify a history thread. Inspect all
+                # index rows so two conflicting paths never become a first-row win.
+                for sid, cwd, _origin in adapter.thread_facts(snap):
+                    if cwd:
+                        key = f"thread:{sid}"
+                        if index_hints.setdefault(key, cwd) != cwd:
+                            index_hints[key] = ""
             unread = manifest.unreadable
             if unread:
                 is_opaque_pb = (
@@ -2236,6 +2279,8 @@ def _collect(
                         detail=detail, has_filters=has_filters, strict_digests=strict_map,
                         want_digest=want_digest, member=member,
                     )
+            if facts.native_id in index_hints:
+                facts.project_hint = index_hints[facts.native_id]
             if check_rollout:
                 parts = facts.locator.split("/")
                 facts.refused = not store_allowed or (
@@ -2346,11 +2391,13 @@ def _collect(
                     backstop.replay_observations(f.obs)
         injected, repeated = backstop.hashes(), backstop.repeated()
         refused = frozenset(f.conv_id for e in stores for f in e.chats if f.refused)
+        bindings = _codex_history_workspaces(stores)
+        summary.resolved_history_workspaces = len(bindings)
 
         # Which batches the cache stands for, and which must be read again to normalize.
         if run_cache is not None:
             for b in batches:
-                b.key = _batch_key(b.store, b.members, backstop)
+                b.key = _batch_key(b.store, b.members, backstop, bindings)
                 b.clean = b.key in run_cache.prior_batches
         again: dict[str, list[_Batch]] = {}
         for b in batches:
@@ -2397,7 +2444,7 @@ def _collect(
                 mp_context=tpar.mp_context(),
                 initializer=tpar._init_pass2_worker,
                 initargs=(config, roots_strs, injected, repeated, refused, spill_dir,
-                          want_digest),
+                          want_digest, bindings),
             ) as pool:
                 p2_results = sorted(pool.map(tpar._pass2_normalize_group, p2_tasks),
                                     key=lambda r: r[0])
@@ -2419,7 +2466,7 @@ def _collect(
                 return spill_dir / f"{conv_seq[0]}.pkl"
 
             for b in dirty:
-                raws = load_raws(b.payload) if b.payload is not None else []
+                raws = bind_history(load_raws(b.payload), bindings) if b.payload is not None else []
                 b.payload = None
                 if not raws:
                     continue
@@ -2471,7 +2518,7 @@ def _collect(
                 entry, rank = group[0].store, group[0].rank
                 raws_by_pos = materialize_raws(entry, rank, [p for b in group for p in b.members])
                 for b in group:
-                    raws = [raws_by_pos[p] for p in b.members]
+                    raws = bind_history([raws_by_pos[p] for p in b.members], bindings)
                     nbatch = normalize_batch(
                         raws, injected_hashes=injected, repeated_hashes=repeated,
                         segment_turns=config.sources.segment_turns,
@@ -3568,6 +3615,8 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
         "duplicates": summary.duplicates, "empty": summary.empty,
         "prompt_logs_skipped": summary.prompt_logs, "unreadable": summary.unreadable,
         "recovered_codex_gaps": summary.recovered_codex_gaps,
+        "pending_codex_gaps": len(summary.codex_gap_candidates),
+        "resolved_history_workspaces": summary.resolved_history_workspaces,
         "opaque_skipped": summary.opaque_skipped,
         "undated": summary.undated, "days": days,
         "hide_patterns": len(rules.patterns), "local_model_patterns": len(rules.models),

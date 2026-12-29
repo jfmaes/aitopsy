@@ -70,6 +70,7 @@ def test_exact_recovery_normal_rules_and_revocation(tmp_path: Path, workers: int
     cfg.transcripts.recover_codex_gaps = []
     revoked = _run(home, out, cache, cfg)
     assert revoked["open_frozen"] and revoked["unreadable"] == 1
+    assert revoked["pending_codex_gaps"] == 1 and "codex_gap_candidates" not in revoked
     assert b"Job 7 is open" not in b"".join(_md(out / "open").values())
 
 

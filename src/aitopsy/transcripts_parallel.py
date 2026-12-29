@@ -26,7 +26,7 @@ from aitopsy.errors import AitopsyError
 from aitopsy.evidence.backstop import BackstopTracker
 from aitopsy.evidence.normalization_types import RawConversation
 from aitopsy.evidence.normalize import normalize_batch
-from aitopsy.evidence.provenance import normalize_workspace_path
+from aitopsy.evidence.provenance import normalize_workspace_path, trusted_workspaces
 from aitopsy.policy.restricted import matcher_for
 from aitopsy.sources._base import digest_records
 from aitopsy.telemetry import StreamingTelemetryWriter
@@ -263,6 +263,11 @@ def decode_chat(
         return facts, None
     facts.conv_id = raw.conv_id
     facts.refused = is_refused
+    if adapter_id == "codex" and cand.kind == "dir":
+        # Retain exactly one observed workspace for matching thread history.
+        # An empty hint vetoes a match, including one offered by the state index.
+        paths = set(trusted_workspaces(raw))
+        facts.project_hint = next(iter(paths)) if len(paths) == 1 else "" if paths else None
     if not raw.turns:
         facts.state = EMPTY
         return facts, None
@@ -280,6 +285,14 @@ def decode_chat(
 
         facts.digest = raw_digest(raw, hosts=False, secrets=False)
     return facts, raw
+
+
+def bind_history(raws: list[RawConversation], bindings: Mapping[str, str]) -> list[RawConversation]:
+    """Apply the same session evidence before normalization on every read path."""
+    for i, raw in enumerate(raws):
+        if (cwd := bindings.get(raw.conv_id)) and not raw.project_id and not raw.cwd:
+            raws[i] = replace(raw, cwd=cwd)
+    return raws
 
 
 def load_raws(payload: Any) -> list[RawConversation]:
@@ -381,6 +394,7 @@ def _init_pass2_worker(
     refused: frozenset[str],
     spill_dir: Path,
     want_key: bool = False,
+    bindings: Mapping[str, str] | None = None,
 ) -> None:
     from aitopsy.pipeline.ingest import discovery_roots
 
@@ -397,6 +411,7 @@ def _init_pass2_worker(
         refused=refused,
         spill_dir=spill_dir,
         want_key=want_key,
+        bindings=bindings or {},
         known={},
         ws_seen={},
     )
@@ -419,7 +434,7 @@ def _pass2_normalize_group(
     ws_seen: dict[str, list[Any] | None] = st["ws_seen"]
     group_ws: set[str] = set()
 
-    raws = load_raws(payload)
+    raws = bind_history(load_raws(payload), st["bindings"])
     if not raws:
         return idx, [], None, {}
     try:

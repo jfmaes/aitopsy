@@ -1029,7 +1029,14 @@ def _render_status(result: dict[str, Any], out: TextIO) -> None:
             for le in last_exports:
                 by_h = le.get("stores_by_harness") or {}
                 summary = ", ".join(f"{k}={v}" for k, v in by_h.items()) or "none"
-                out.write(f"  {le.get('machine', '?')}: {summary}\n")
+                label = " (previous export)" if le.get("stale") else ""
+                out.write(f"  {le.get('machine', '?')}{label}: {summary}\n")
+                resolved = le.get("resolved_history_workspaces", 0)
+                recovered = le.get("recovered_codex_gaps", 0)
+                pending = le.get("pending_codex_gaps", 0)
+                if resolved or recovered or pending:
+                    out.write(f"    Codex history workspaces resolved={resolved}, "
+                              f"gaps recovered={recovered}, pending review={pending}\n")
                 totals = le.get("conversations")
                 if totals:
                     out.write(f"    open candidates={totals.get('open', 0)}, "

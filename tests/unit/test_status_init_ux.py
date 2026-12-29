@@ -252,9 +252,19 @@ def test_status_reads_cached_reasons_and_shows_when_open_publication_freezes(
     assert data["last_exports"] == [{
         "machine": "box", "complete": True, "open_frozen": False, "detail": "prose",
         "zone": "UTC", "stores_by_harness": {"claude_code": 1}, "unreadable": 0,
-        "recovered_codex_gaps": 0,
+        "recovered_codex_gaps": 0, "pending_codex_gaps": 0, "resolved_history_workspaces": 0,
         "conversations": {"open": 1, "hidden": 1}, "hidden": {"marker": 1}, "not_written": {},
     }]
+    # Keep the last summary as historical evidence, even during a long export.
+    # It must never be treated as confirmation of the current mirror.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("UPDATE meta SET value = '0' WHERE key = 'valid'")
+        conn.commit()
+        prior = status()
+        assert prior["last_exports"] == [{**data["last_exports"][0], "stale": True}]
+        assert any("STALE" in w for w in prior["warnings"])
+        conn.execute("UPDATE meta SET value = '1' WHERE key = 'valid'")
+        conn.commit()
     # A previous-version cache kept only the fast signature. An interrupted export
     # invalidates that signature, so the previous success must no longer be shown.
     with closing(sqlite3.connect(db)) as conn:
