@@ -29,6 +29,15 @@ def test_hook_mirror_skips_cold_and_busy_and_pushes_only_on_change(
     mirror = tmp_path / "mirror"
     cfg_file = tmp_path / "config.toml"
     cfg_file.write_text(f'[transcripts]\nout = "{mirror.as_posix()}"\n', encoding="utf-8")
+    monkeypatch.setenv("AITOPSY_CACHE_DIR", str(tmp_path / "cache"))
+
+    def outcome() -> str:
+        code, raw, _ = _run_cli("--config", str(cfg_file), "--state-dir", str(state),
+                                "hook", "status", "--dir", str(tmp_path), "--json")
+        assert code == 0
+        last = json.loads(raw)["data"]["last_mirror"]
+        assert set(last) == {"outcome", "at"} and last["at"].endswith("Z")
+        return last["outcome"]
 
     # 1) Cold cache -> exits 0 with skipped="cold", never pushes
     calls: list[dict[str, Any]] = []
@@ -53,6 +62,7 @@ def test_hook_mirror_skips_cold_and_busy_and_pushes_only_on_change(
     data = json.loads(out)["data"]
     assert data["hook"] == "mirror"
     assert data["skipped"] == "cold"
+    assert outcome() == "cold"
     assert calls and calls[0]["require_warm"] is True
     assert calls[0]["cache_dir"] is not None
     assert pushes == []
@@ -68,6 +78,7 @@ def test_hook_mirror_skips_cold_and_busy_and_pushes_only_on_change(
     )
     assert code2 == 0, out2
     assert json.loads(out2)["data"]["skipped"] == "busy"
+    assert outcome() == "busy"
 
     # 3) Warm refresh that updates open manifest generation -> triggers push_lane once
     man_dir = mirror / "open" / "box1"
@@ -104,6 +115,11 @@ def test_hook_mirror_skips_cold_and_busy_and_pushes_only_on_change(
     assert d4["generation_changed"] is True
     assert d4["pushed"] == {"pushed": True}
     assert len(pushes) == 1 and pushes[0]["machine"] == "box1"
+    assert outcome() == "complete"
+    monkeypatch.setattr(transcripts_mod, "export_transcripts", lambda *a, **k: {"complete": False})
+    _run_cli("--config", str(cfg_file), "--state-dir", str(state),
+             "hook", "mirror", "--machine", "box1", "--json")
+    assert outcome() == "incomplete"
 
 
 def test_hook_mirror_detach_spawns_one_shot_subprocess(

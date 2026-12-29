@@ -165,6 +165,17 @@ def test_hook_install_preview_commit_idempotent_and_uninstall_preserves_user_hoo
     assert code_h == 0 and "Hook install (preview" in hout and "Preview only." in hout
 
 
+def test_direct_wsl_execution_is_detected_without_parsing_shell_commands() -> None:
+    from aitopsy.commands.hook_install import _is_aitopsy_mirror_cmd
+
+    prefix = "wsl.exe --distribution Ubuntu --exec "
+    command = "/home/example/.local/bin/aitopsy hook mirror --detach"
+    assert _is_aitopsy_mirror_cmd(prefix + command)
+    assert not _is_aitopsy_mirror_cmd(prefix + "echo " + command)
+    assert not _is_aitopsy_mirror_cmd(prefix + "bash -c '" + command + "'")
+    assert not _is_aitopsy_mirror_cmd(prefix + command.replace("mirror", "recall"))
+
+
 def test_hook_install_security_guards_symlink_and_malformed_json(tmp_path: Path) -> None:
     base = tmp_path / "home"
     (base / ".claude").mkdir(parents=True)

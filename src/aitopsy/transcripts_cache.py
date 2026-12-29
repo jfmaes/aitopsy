@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from aitopsy.policy.taint import is_unknown_compartment
 from aitopsy.transcripts_parallel import ChatFacts
 
 CACHE_VERSION = "transcripts-cache.v1"
@@ -77,6 +78,31 @@ def cache_file(cache_dir: Path, out_dir: Path, machine: str) -> Path:
     return Path(cache_dir).expanduser() / "transcripts" / f"{key}.sqlite"
 
 
+def _include_legacy_counts(conn: sqlite3.Connection, status: dict[str, Any]) -> dict[str, Any]:
+    """Older complete exports have per-file metadata but no unassigned totals."""
+    if "open_unknown_workspaces" in status or status.get("complete") is not True:
+        return status
+    totals = status.get("conversations")
+    if not isinstance(totals, dict) or type(totals.get("open")) is not int:
+        return status
+    counts: Counter[str] = Counter()
+    seen = 0
+    with contextlib.suppress(sqlite3.Error):
+        for project, harness in conn.execute(
+            "SELECT json_extract(record, '$.project'), json_extract(record, '$.harness') "
+            "FROM outputs WHERE published = 1 AND variant = 'open' "
+            "AND json_extract(record, '$.lane') = 'open'"
+        ):
+            if not isinstance(project, str) or not isinstance(harness, str):
+                return status
+            seen += 1
+            if is_unknown_compartment(project):
+                counts[harness] += 1
+        if seen == totals["open"]:
+            return {**status, "open_unknown_workspaces": dict(counts)}
+    return status
+
+
 def read_export_status(path: Path) -> dict[str, Any] | None:
     """Read only the latest export summary, without initializing or repairing a cache."""
     with contextlib.suppress(OSError, sqlite3.Error, ValueError, TypeError):
@@ -93,12 +119,12 @@ def read_export_status(path: Path) -> dict[str, Any] | None:
             if "export_status" in meta:
                 status = json.loads(meta["export_status"])
                 if isinstance(status, dict) and status.get("complete") is valid:
-                    return status
+                    return _include_legacy_counts(conn, status)
                 if (meta.get("valid") == "0" and isinstance(status, dict)
                         and status.get("complete") is True):
                     # The cache is unusable, but the previous counts are still
                     # useful while refreshing or after an interruption.
-                    return {**status, "stale": True}
+                    return _include_legacy_counts(conn, {**status, "stale": True})
             elif valid:  # Older caches embed the result in a much larger signature.
                 row = conn.execute(
                     "SELECT json_extract(value, '$.result') FROM meta WHERE key = 'fast_sig'"
@@ -109,7 +135,7 @@ def read_export_status(path: Path) -> dict[str, Any] | None:
                         result["stores_by_harness"] = dict(conn.execute(
                             "SELECT adapter_id, count(*) FROM stores GROUP BY adapter_id"
                         ))
-                        return result
+                        return _include_legacy_counts(conn, result)
     return None
 
 
@@ -214,7 +240,7 @@ class TranscriptCache:
         status = {k: result[k] for k in (
             "detail", "time_zone", "complete", "open_frozen", "unreadable", "hidden", "not_written",
             "conversations", "recovered_codex_gaps", "pending_codex_gaps",
-            "resolved_history_workspaces",
+            "resolved_history_workspaces", "open_unknown_workspaces",
         )}
         status["stores_by_harness"] = Counter(st.adapter_id for st in stores)
         with contextlib.suppress(sqlite3.Error):

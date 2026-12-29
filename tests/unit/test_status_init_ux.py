@@ -253,6 +253,7 @@ def test_status_reads_cached_reasons_and_shows_when_open_publication_freezes(
         "machine": "box", "complete": True, "open_frozen": False, "detail": "prose",
         "zone": "UTC", "stores_by_harness": {"claude_code": 1}, "unreadable": 0,
         "recovered_codex_gaps": 0, "pending_codex_gaps": 0, "resolved_history_workspaces": 0,
+        "open_unknown_workspaces": {},
         "conversations": {"open": 1, "hidden": 1}, "hidden": {"marker": 1}, "not_written": {},
     }]
     # Keep the last summary as historical evidence, even during a long export.
@@ -291,6 +292,35 @@ def test_status_reads_cached_reasons_and_shows_when_open_publication_freezes(
     assert status()["last_exports"] == data["last_exports"]
 
 
+def test_unassigned_counts_survive_a_legacy_cache_but_never_guess_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_thread_fixtures import HISTORY_DB, agent, history_db
+    from test_transcripts_incremental import _cfg, _run, _settle, _sid
+
+    home, mirror, cache = tmp_path / "home", tmp_path / "out", tmp_path / "cache"
+    monkeypatch.setenv("AITOPSY_CACHE_DIR", str(cache))
+    history = home / ".codex" / HISTORY_DB
+    history_db(history, {_sid(7): [(5, agent("extra", "Missing workspace."))]})
+    _settle(history)
+    cfg = _cfg(unknown_workspace="open", unknown_model="open")
+    assert _run(home, mirror, cache, cfg)["open_unknown_workspaces"] == {"codex": 1}
+    args = ("status", "--state-dir", str(tmp_path / "state"), "--out", str(mirror))
+
+    def report() -> dict:
+        return json.loads(_run_cli(*args, "--json")[1])["data"]["last_exports"][0]
+
+    assert "open without workspace=1 (codex=1)" in _run_cli(*args)[1]
+    with closing(sqlite3.connect(cache_file(cache, mirror, "box"))) as conn:
+        conn.execute("UPDATE meta SET value=json_remove(value, '$.open_unknown_workspaces') "
+                     "WHERE key='export_status'")
+        conn.commit()
+        assert report()["open_unknown_workspaces"] == {"codex": 1}
+        conn.execute("DELETE FROM outputs")
+        conn.commit()
+        assert "open_unknown_workspaces" not in report()
+
+
 def test_status_reports_first_frozen_export_with_no_published_lanes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -307,4 +337,5 @@ def test_status_reports_first_frozen_export_with_no_published_lanes(
     data = json.loads(out)["data"]
     assert not data["mirror"]["open"] and not data["mirror"]["hidden"]
     latest, = data["last_exports"]
+    assert "open_unknown_workspaces" not in latest
     assert latest["machine"] == "box" and latest["open_frozen"] is True

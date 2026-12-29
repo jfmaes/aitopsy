@@ -80,6 +80,7 @@ from aitopsy.evidence.normalize import normalize_batch
 from aitopsy.evidence.provenance import normalize_workspace_path
 from aitopsy.policy.pii import residual_findings, sanitize
 from aitopsy.policy.restricted import RestrictedMatcher, git_identity, matcher_for
+from aitopsy.policy.taint import is_unknown_compartment
 from aitopsy.sources._base import digest_records
 from aitopsy.telemetry import (
     DETAIL_MODES,
@@ -1392,7 +1393,7 @@ def _build(
 
 @dataclass(slots=True)
 class _FileMeta:
-    """Lightweight per-conversation metadata retained for day index generation only."""
+    """Per-conversation metadata for day indexes and export counts."""
 
     lane: str
     rel: str
@@ -3632,6 +3633,10 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
         "recovered_codex_gaps": summary.recovered_codex_gaps,
         "pending_codex_gaps": len(summary.codex_gap_candidates),
         "resolved_history_workspaces": summary.resolved_history_workspaces,
+        "open_unknown_workspaces": dict(Counter(
+            f.harness for f in file_metas
+            if f.lane == OPEN and is_unknown_compartment(f.project)
+        )),
         "opaque_skipped": summary.opaque_skipped,
         "undated": summary.undated, "days": days,
         "hide_patterns": len(rules.patterns), "local_model_patterns": len(rules.models),

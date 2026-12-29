@@ -822,7 +822,11 @@ for Claude Code (`~/.claude/settings.json`), Codex (`~/.codex/hooks.json`), Anti
 (`~/.grok/hooks/aitopsy-mirror.json`) — `--target all` automatically detects which harness
 directories exist on disk — preview-only by default, writing only with `--commit` and
 preserving all unrelated user hooks. `hook status` inspects installed mirror and recall hooks
-across all supported harnesses. Relative paths (including relative `[transcripts].out`,
+across all supported harnesses. Its `last_mirror` field reports the last local mirror
+worker outcome and UTC time. A detached launch alone does not count as a refresh.
+`cold` needs a regular export, `busy` means another export held the lock, and
+`incomplete` or `error` warrants checking `aitopsy status`. Check push status separately.
+Relative paths (including relative `[transcripts].out`,
 resolved against the current working directory) are converted to absolute paths before writing.
 Neither `session-end` nor `mirror` reads stdin; `hook recall` reads only the harness event JSON
 from stdin.
@@ -897,6 +901,10 @@ aitopsy skill {show,install} [--target {agents,claude,codex,cursor}] [--dir DIR]
   reports the active `config.toml` origin (`flag`, `env`, or `default`) and symlink target,
   warns when any isolation mode is set to `"open"`, and lists installed AI agent skills. Pass
   `--scan` (or `--root DIR`) to probe live local harness stores.
+  The `last_exports[].open_unknown_workspaces` counts include open delegated chats,
+  grouped by harness. An empty map means zero. An absent field means the count is
+  unavailable. A stale report describes the previous export. The `hidden` map tracks
+  routing reasons separately.
 - **`find`** queries exported transcript mirrors read-only (`open/` by default; `--lane hidden`
   locally only). By default it runs instant SQLite FTS5 event search (falling back to Markdown
   search when no `telemetry.sqlite` exists); `--files` searches Markdown directly, `--summary`

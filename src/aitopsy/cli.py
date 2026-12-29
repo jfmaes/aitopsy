@@ -1041,6 +1041,11 @@ def _render_status(result: dict[str, Any], out: TextIO) -> None:
                 if totals:
                     out.write(f"    open candidates={totals.get('open', 0)}, "
                               f"hidden={totals.get('hidden', 0)}\n")
+                unassigned = le.get("open_unknown_workspaces")
+                if unassigned is not None:
+                    by_source = ", ".join(f"{k}={v}" for k, v in unassigned.items())
+                    out.write(f"    open without workspace={sum(unassigned.values())}"
+                              + (f" ({by_source})" if by_source else "") + "\n")
                 for category in ("hidden", "not_written"):
                     reasons = le.get(category) or {}
                     if reasons:

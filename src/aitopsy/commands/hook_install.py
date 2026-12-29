@@ -106,6 +106,11 @@ def _is_aitopsy_hook_action_cmd(command: Any, action: str) -> bool:
             tokens = shlex.split(command, posix=posix_mode)
         except ValueError:
             continue
+        # A Windows client may invoke the WSL installation directly. Never
+        # interpret a shell string or look for a command inside arbitrary args.
+        if (len(tokens) >= 4 and tokens[0].lower() == "wsl.exe"
+                and tokens[1] == "--distribution" and tokens[3] == "--exec"):
+            tokens = tokens[4:]
         if len(tokens) < 3:
             continue
         first = tokens[0].strip('"').strip("'")
@@ -984,6 +989,7 @@ def run_hook_status(args: argparse.Namespace, ctx: CommandContext) -> dict[str, 
         "hook": "status",
         "dir": str(base_dir),
         "harnesses": harnesses,
+        "last_mirror": sync_state.get("last_mirror"),
         "sync": list(sync_state.get("entries", {}).values()),
     }
 

@@ -113,7 +113,11 @@ def read_hook_sync_state(cache_dir: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {"entries": {}}
     entries = data.get("entries") if isinstance(data, dict) else None
-    return {"entries": dict(entries) if isinstance(entries, dict) else {}}
+    state: dict[str, Any] = {"entries": dict(entries) if isinstance(entries, dict) else {}}
+    last = data.get("last_mirror") if isinstance(data, dict) else None
+    if isinstance(last, dict):
+        state["last_mirror"] = last
+    return state
 
 
 def _write_hook_sync_state(cache_dir: Path, state: dict[str, Any]) -> None:
@@ -247,6 +251,29 @@ def _spawn_detached_mirror(args: argparse.Namespace, ctx: CommandContext, out_di
 
 
 def run_mirror_hook(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
+    """Report the last worker outcome even when a detached caller discards stdout."""
+    outcome = "error"
+    try:
+        result = _refresh_mirror(args, ctx)
+        if result.get("detached"):
+            outcome = ""  # Only the worker can tell whether a refresh took place.
+        elif result.get("skipped") in ("busy", "cold"):
+            outcome = result["skipped"]
+        elif result["mirror"].get("complete") is not True:
+            outcome = "incomplete"
+        else:
+            outcome = "complete"
+        return result
+    finally:
+        if outcome:
+            cache = ctx.paths.cache_dir
+            with contextlib.suppress(OSError, UsageError), _sync_state_lock(cache):
+                state = read_hook_sync_state(cache)
+                state["last_mirror"] = {"outcome": outcome, "at": _utc_now_iso()}
+                _write_hook_sync_state(cache, state)
+
+
+def _refresh_mirror(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
     """One-shot incremental transcript mirror refresh (never blocks, never runs cold)."""
     from aitopsy.transcripts import SOURCES, export_transcripts, resolve_machine_label
 

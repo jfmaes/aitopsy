@@ -136,6 +136,9 @@ def _export_summary(machine: str, result: dict[str, Any]) -> dict[str, Any]:
         "recovered_codex_gaps": _safe_int(result.get("recovered_codex_gaps")),
         "pending_codex_gaps": _safe_int(result.get("pending_codex_gaps")),
         "resolved_history_workspaces": _safe_int(result.get("resolved_history_workspaces")),
+        **({"open_unknown_workspaces": counts("open_unknown_workspaces", tr.SOURCES)}
+           if result.get("complete") is True
+           and isinstance(result.get("open_unknown_workspaces"), dict) else {}),
         **({"stale": True} if result.get("stale") is True else {}),
         "conversations": counts("conversations", (tr.OPEN, tr.HIDDEN)),
         "hidden": counts("hidden", (
