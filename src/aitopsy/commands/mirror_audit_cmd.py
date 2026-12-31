@@ -8,7 +8,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from aitopsy.commands.find_cmd import _resolve_lane_dir
+from aitopsy.commands.find_cmd import (
+    _export_root,
+    _resolve_lane_dir,
+    export_health_entries,
+    format_export_warnings,
+)
 from aitopsy.errors import UsageError
 from aitopsy.telemetry_audit import audit_mirror, render_audit_html
 
@@ -52,7 +57,15 @@ def run_audit_mirror(args: Any, ctx: Any) -> dict[str, Any]:
     if raw_html is not None and not str(raw_html).strip():
         raise UsageError("--html requires a non-empty file path")
 
-    lane_dir = _resolve_lane_dir(mirror_out, lane)
+    machine = getattr(args, "machine", None)
+    cache_dir = ctx.paths.cache_dir
+    lane_dir = _resolve_lane_dir(mirror_out, lane, cache_dir=cache_dir)
+    export_root = _export_root(mirror_out, lane_dir, lane)
+    warnings = format_export_warnings(
+        export_health_entries(export_root, cache_dir, machine_filter=machine),
+        export_root,
+        lane=lane,
+    )
     report = audit_mirror(
         lane_dir,
         lane=lane,
@@ -60,11 +73,13 @@ def run_audit_mirror(args: Any, ctx: Any) -> dict[str, Any]:
         date_to=getattr(args, "date_to", None),
         project=getattr(args, "project", None),
         harness=getattr(args, "harness", None),
-        machine=getattr(args, "machine", None),
+        machine=machine,
         model=getattr(args, "model", None),
         include_delegated=bool(getattr(args, "include_delegated", False)),
         top_k=limit,
     )
+    if warnings:
+        report["warnings"] = warnings
     if raw_html is not None:
         written = _write_html_report(
             str(raw_html),

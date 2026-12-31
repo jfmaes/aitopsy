@@ -117,9 +117,13 @@ class SeededTelemetryWriter(StreamingTelemetryWriter):
                              [(cid,) for cid in self._kept])
             conn.execute("INSERT INTO main.conversations SELECT * FROM seed.conversations "
                          "WHERE conv_id IN (SELECT conv_id FROM temp.kept_ids)")
+            # A near-complete seed is already in output order. Avoid random
+            # index lookups and a second sort of every retained text blob.
+            seed_events = conn.execute("SELECT COUNT(*) FROM seed.events").fetchone()[0]
+            scan = "NOT INDEXED" if sum(self._kept.values()) * 10 >= seed_events * 9 else ""
             conn.execute(
                 f"INSERT INTO main.events ({_EVENT_COLUMNS}) SELECT {_EVENT_COLUMNS} "
-                "FROM seed.events WHERE conv_id IN (SELECT conv_id FROM temp.kept_ids) "
+                f"FROM seed.events {scan} WHERE conv_id IN (SELECT conv_id FROM temp.kept_ids) "
                 "ORDER BY rowid"
             )
             held = dict(conn.execute(

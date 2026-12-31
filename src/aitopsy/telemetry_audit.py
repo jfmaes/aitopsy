@@ -22,6 +22,7 @@ from typing import Any
 from aitopsy.domain.evidence import AuthorKind, CanonicalEvent, ContentBlock, MessageKind
 from aitopsy.errors import UsageError
 from aitopsy.telemetry import (
+    _FAILED_TOOL_RESULT,
     _MAX_SQL_TOKENS,
     _iter_machine_dbs,
     _set_query_deadline,
@@ -251,11 +252,7 @@ def audit_mirror(
                 base = conn.execute(
                     f"SELECT COUNT(*), COUNT(DISTINCT e.conv_id), "
                     f"SUM(CASE WHEN e.event_role = 'tool_call' THEN 1 ELSE 0 END), "
-                    f"SUM(CASE WHEN e.event_role = 'tool_result' AND ("
-                    f"e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
-                    f"OR (e.err_sig IS NOT NULL AND e.err_sig != '') "
-                    f"OR e.tool_status IN ('failed', 'cancelled', 'timeout')"
-                    f") THEN 1 ELSE 0 END) "
+                    f"SUM(CASE WHEN {_FAILED_TOOL_RESULT} THEN 1 ELSE 0 END) "
                     f"{from_where}",
                     params,
                 ).fetchone()
@@ -268,11 +265,7 @@ def audit_mirror(
                 for h_val, c_cnt, tc_cnt, te_cnt, in_tok, out_tok in conn.execute(
                     f"SELECT COALESCE(c.harness, 'unknown'), COUNT(DISTINCT e.conv_id), "
                     f"SUM(CASE WHEN e.event_role = 'tool_call' THEN 1 ELSE 0 END), "
-                    f"SUM(CASE WHEN e.event_role = 'tool_result' AND ("
-                    f"e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
-                    f"OR (e.err_sig IS NOT NULL AND e.err_sig != '') "
-                    f"OR e.tool_status IN ('failed', 'cancelled', 'timeout')"
-                    f") THEN 1 ELSE 0 END), "
+                    f"SUM(CASE WHEN {_FAILED_TOOL_RESULT} THEN 1 ELSE 0 END), "
                     f"CAST(TOTAL(CASE WHEN e.input_tokens BETWEEN 0 AND ? "
                     f"THEN e.input_tokens ELSE 0 END) AS INTEGER), "
                     f"CAST(TOTAL(CASE WHEN e.output_tokens BETWEEN 0 AND ? "
@@ -291,11 +284,7 @@ def audit_mirror(
                 for m_val, c_cnt, tc_cnt, te_cnt, in_tok, out_tok in conn.execute(
                     f"SELECT e.model, COUNT(DISTINCT e.conv_id), "
                     f"SUM(CASE WHEN e.event_role = 'tool_call' THEN 1 ELSE 0 END), "
-                    f"SUM(CASE WHEN e.event_role = 'tool_result' AND ("
-                    f"e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
-                    f"OR (e.err_sig IS NOT NULL AND e.err_sig != '') "
-                    f"OR e.tool_status IN ('failed', 'cancelled', 'timeout')"
-                    f") THEN 1 ELSE 0 END), "
+                    f"SUM(CASE WHEN {_FAILED_TOOL_RESULT} THEN 1 ELSE 0 END), "
                     f"CAST(TOTAL(CASE WHEN e.input_tokens BETWEEN 0 AND ? "
                     f"THEN e.input_tokens ELSE 0 END) AS INTEGER), "
                     f"CAST(TOTAL(CASE WHEN e.output_tokens BETWEEN 0 AND ? "
@@ -314,10 +303,7 @@ def audit_mirror(
                 # Top failing tools & err_sig counts (no raw commands)
                 for srv_val, tool_val, cnt in conn.execute(
                     f"SELECT e.mcp_server, e.tool_name, COUNT(*) {from_where} "
-                    f"AND e.event_role = 'tool_result' "
-                    f"AND (e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
-                    f"OR (e.err_sig IS NOT NULL AND e.err_sig != '') "
-                    f"OR e.tool_status IN ('failed', 'cancelled', 'timeout')) "
+                    f"AND {_FAILED_TOOL_RESULT} "
                     f"GROUP BY e.mcp_server, e.tool_name",
                     params,
                 ):
@@ -330,7 +316,7 @@ def audit_mirror(
 
                 for sig_val, cnt in conn.execute(
                     f"SELECT e.err_sig, COUNT(*) {from_where} "
-                    f"AND e.err_sig IS NOT NULL AND e.err_sig != '' "
+                    f"AND {_FAILED_TOOL_RESULT} AND e.err_sig IS NOT NULL AND e.err_sig != '' "
                     f"GROUP BY e.err_sig",
                     params,
                 ):
@@ -339,11 +325,7 @@ def audit_mirror(
                 for day_val, d_calls, d_errs in conn.execute(
                     f"SELECT e.local_day, "
                     f"SUM(CASE WHEN e.event_role = 'tool_call' THEN 1 ELSE 0 END), "
-                    f"SUM(CASE WHEN e.event_role = 'tool_result' AND ("
-                    f"e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
-                    f"OR (e.err_sig IS NOT NULL AND e.err_sig != '') "
-                    f"OR e.tool_status IN ('failed', 'cancelled', 'timeout')"
-                    f") THEN 1 ELSE 0 END) "
+                    f"SUM(CASE WHEN {_FAILED_TOOL_RESULT} THEN 1 ELSE 0 END) "
                     f"{from_where} AND e.local_day IS NOT NULL AND e.local_day != '' "
                     f"GROUP BY e.local_day",
                     params,

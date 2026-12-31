@@ -18,7 +18,7 @@ from aitopsy.evidence.compaction import TOOL_ID_KEYS
 from aitopsy.evidence.lineage_links import is_untrusted_store
 from aitopsy.evidence.normalize import NormalizedBatch
 from aitopsy.evidence.provenance import metadata_workspaces, project_key_for_path
-from aitopsy.evidence.status import typed_status
+from aitopsy.evidence.status import is_non_success, typed_status
 from aitopsy.pipeline import incremental as inc
 from aitopsy.pipeline import native_copies
 from aitopsy.pipeline import persist as ppers
@@ -142,7 +142,11 @@ def raw_conversation(
                 workspace = next(metadata_workspaces(meta), None)
             if not text.strip():
                 extra_paths.update(dict.fromkeys(metadata_workspaces(meta)))
-        if not text.strip():
+        # A visible tool failure is evidence even when the tool printed nothing.
+        if not text.strip() and not (
+            native and rec.get("author") == AuthorKind.TOOL_RESULT.value
+            and not meta.get("hidden") and is_non_success(typed_status(meta))
+        ):
             continue
         session = session or next((str(meta[k]) for k in _SESSION_KEYS if meta.get(k)), None)
         transport = _transport_for(adapter_id, rec, meta)

@@ -33,6 +33,8 @@ from aitopsy.telemetry import StreamingTelemetryWriter
 
 CHUNK_MAX_CONVS = 256  # chats per normalization batch
 CHUNK_MAX_BYTES = 32 * 1024 * 1024  # bytes per normalization batch
+INDEPENDENT_BATCH_CONVS = 4  # bounded sub-batch size for proven independent chats
+_GKEY_SEP = "\x1f"
 
 
 def mp_context() -> mp.context.BaseContext:
@@ -135,6 +137,229 @@ def plan_batches(
         if done is not None:
             out.append(done)
     return out + planner.finish()
+
+
+def _peer_tag(kind: str, value: str) -> str:
+    """Compact opaque digest tag linking chats that may interact in ``normalize_batch``."""
+    import hashlib
+
+    digest = hashlib.sha256(f"{kind}:{value}".encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{kind}{digest}"
+
+
+def encode_group_key(ws_key: str, peer_tags: Sequence[str] = ()) -> str:
+    """Pack a workspace key and opaque peer-linkage tags into ``ChatFacts.gkey``."""
+    clean_ws = ws_key.replace(_GKEY_SEP, "")
+    if not peer_tags:
+        return clean_ws
+    return _GKEY_SEP.join((clean_ws, *dict.fromkeys(peer_tags)))
+
+
+def decode_group_key(gkey: str) -> tuple[str, tuple[str, ...]]:
+    """Inverse of :func:`encode_group_key` (legacy keys without separator have no tags)."""
+    if _GKEY_SEP not in gkey:
+        return gkey, ()
+    parts = gkey.split(_GKEY_SEP)
+    return parts[0], tuple(p for p in parts[1:] if p)
+
+
+def _canonical_first_turns(raw: RawConversation, *, untrusted: bool) -> list[Any]:
+    """Select turn(s) that can land at canonical index 0 after ``_order_session``."""
+    from aitopsy.domain.evidence import timestamp_key
+
+    if not raw.turns:
+        return []
+    if untrusted:
+        return [raw.turns[0]]
+    instants = [timestamp_key(t.ts) for t in raw.turns]
+    if all(instants):
+        earliest = min(instants)
+        return [t for t, inst in zip(raw.turns, instants, strict=True) if inst == earliest]
+    return [raw.turns[0]]
+
+
+def chat_peer_tags(raw: RawConversation) -> tuple[str, ...]:
+    """Opaque tags capturing every cross-chat dependency inside ``normalize_batch``.
+
+    Two chats in the same store can only interact during ``normalize_batch`` through:
+    shared ``provider_session_id``/``delegation_id``, explicit ``raw.links`` or
+    ``parent_session_id`` metadata (including ``superseded_by`` alias hints), store-level
+    links (applied in :func:`plan_linked_batches`), duplicate ``conv_id``/``native_id``,
+    or a shared canonical turn-0 fingerprint (exact copy, prefix, or fork overlap).
+    """
+    from aitopsy.domain.evidence import MessageKind
+    from aitopsy.errors import PolicyBlockedError
+    from aitopsy.evidence.authorship import MessageEnvelope, classify
+    from aitopsy.evidence.lineage_links import is_untrusted_store, may_join
+    from aitopsy.evidence.lineage_proof import _observation_time, exact_text
+    from aitopsy.evidence.lineage_turns import copy_class
+    from aitopsy.evidence.normalize import _links, clamp_authorship
+    from aitopsy.policy.pii import sanitize
+
+    tags: dict[str, None] = {}
+    if may_join(raw.store_kind):
+        shared_id = raw.provider_session_id or raw.delegation_id
+        if shared_id:
+            tags[_peer_tag("s", str(shared_id))] = None
+    for link in _links(raw):
+        dst_cid = link.get("dst_conv_id")
+        dst_nid = link.get("dst_native_id")
+        if dst_cid:
+            tags[_peer_tag("c", str(dst_cid))] = None
+        if dst_nid:
+            tags[_peer_tag("n", str(dst_nid))] = None
+    untrusted = is_untrusted_store(raw.store_kind)
+    for turn in _canonical_first_turns(raw, untrusted=untrusted):
+        authorship = clamp_authorship(
+            classify(MessageEnvelope(turn.role, turn.text, turn.transport)),
+            raw.max_trust,
+        )
+        visible = authorship.visible_text(turn.text) if authorship.author.is_human else turn.text
+        tkind = (
+            MessageKind.THINKING
+            if turn.kind == MessageKind.THINKING.value
+            else MessageKind.META
+            if turn.kind == MessageKind.META.value
+            else MessageKind.TEXT
+        )
+        cls = copy_class(authorship.author, tkind)
+        obs_time = (
+            _observation_time(turn.ts)
+            if not untrusted and isinstance(turn.ts, str) and turn.ts
+            else ""
+        )
+        cmd_val: Any = None
+        for source in (turn.meta or {}, turn.transport or {}):
+            if source.get("command") not in (None, ""):
+                cmd_val = source["command"]
+                break
+        if cmd_val is None and turn.command:
+            cmd_val = turn.command
+        cmd = "" if cmd_val is None else str(cmd_val)
+        cmd_is_scalar = isinstance(cmd_val, bool | int | float)
+        raw_pair = (visible, cmd)
+        pairs: list[tuple[str, str]] = [raw_pair]
+
+        def _san_pair(
+            hosts: bool, secrets: bool,
+            _vis: str = visible, _cmd: str = cmd, _scalar: bool = cmd_is_scalar,
+        ) -> tuple[str, str] | None:
+            try:
+                s_vis = sanitize(_vis, hosts=hosts, secrets=secrets).text
+                s_cmd = _cmd if (not _cmd or _scalar) else sanitize(
+                    _cmd, hosts=hosts, secrets=secrets
+                ).text
+                return (s_vis, s_cmd)
+            except PolicyBlockedError:
+                return None
+
+        # Match normalize._prepare_turn / _telemetry across all (hosts, secrets) modes.
+        san_both = _san_pair(True, True)
+        if san_both is not None and san_both != raw_pair:
+            pairs.append(san_both)
+            for h_flag, s_flag in ((False, True), (True, False)):
+                san_alt = _san_pair(h_flag, s_flag)
+                if san_alt is not None and san_alt not in pairs:
+                    pairs.append(san_alt)
+        for p_vis, p_cmd in pairs:
+            tags[_peer_tag("t", f"{obs_time}\0{cls}\0{exact_text(p_vis)}\0{p_cmd}")] = None
+        # Tool results are compacted and >=80-char human turns in trusted stores can lose
+        # paragraphs to backstop stripping; over-group on (time, class).
+        if authorship.author is AuthorKind.TOOL_RESULT:
+            for _p_vis, p_cmd in pairs:
+                tags[_peer_tag("r", f"{obs_time}\0{p_cmd}")] = None
+        elif (
+            not untrusted
+            and authorship.author.is_human
+            and len(visible) >= 80
+        ):
+            tags[_peer_tag("b", f"{obs_time}\0{cls}")] = None
+    return tuple(tags)
+
+
+def plan_linked_batches(
+    items: Sequence[tuple[int, ChatFacts]],
+    links: Sequence[Sequence[str]] = (),
+    *,
+    max_convs: int | None = None,
+    max_bytes: int | None = None,
+    indep_max_convs: int = INDEPENDENT_BATCH_CONVS,
+) -> list[list[int]]:
+    """Keep linked/fork/duplicate components together; sub-batch proven independent chats."""
+    if not items:
+        return []
+    defaults = BatchPlanner()
+    eff_max_convs = defaults._max_convs if max_convs is None else max_convs
+    eff_max_bytes = defaults._max_bytes if max_bytes is None else max_bytes
+    eff_indep = max(1, min(eff_max_convs, indep_max_convs))
+
+    n = len(items)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    ws_keys: list[str] = []
+    by_tag: dict[str, int] = {}
+    for i, (_pos, facts) in enumerate(items):
+        ws_key, peer_tags = decode_group_key(facts.gkey)
+        ws_keys.append(ws_key)
+        all_tags = list(peer_tags)
+        if facts.conv_id:
+            all_tags.append(_peer_tag("c", facts.conv_id))
+        if facts.native_id:
+            all_tags.append(_peer_tag("n", facts.native_id))
+        for tag in all_tags:
+            first = by_tag.setdefault(tag, i)
+            if first != i:
+                union(first, i)
+    for edge in links:
+        if len(edge) < 2:
+            continue
+        src, dst = str(edge[0] or ""), str(edge[1] or "")
+        if not src or not dst:
+            continue
+        ia = by_tag.get(_peer_tag("n", src))
+        ib = by_tag.get(_peer_tag("n", dst))
+        if ia is not None and ib is not None:
+            union(ia, ib)
+
+    comps: dict[int, list[int]] = {}
+    for i in range(n):
+        comps.setdefault(find(i), []).append(i)
+
+    out: list[list[int]] = []
+    indep_indices: list[int] = []
+    for comp in comps.values():
+        if len(comp) == 1:
+            indep_indices.append(comp[0])
+        else:
+            comp_pos = sorted(items[i][0] for i in comp)
+            for start in range(0, len(comp_pos), eff_max_convs):
+                out.append(comp_pos[start : start + eff_max_convs])
+
+    if indep_indices:
+        planner = BatchPlanner(max_convs=eff_indep, max_bytes=eff_max_bytes)
+        for i in sorted(indep_indices):
+            pos, facts = items[i]
+            done = planner.add(pos, ws_keys[i], facts.rbytes)
+            if done is not None:
+                out.append(done)
+        out.extend(planner.finish())
+
+    out.sort(key=lambda grp: grp[0])
+    return out
 
 
 def _trim_prose_records(
@@ -280,7 +505,7 @@ def decode_chat(
     facts.state = RECOVERED if gap_line else OK
     facts.obs = BackstopTracker.extract_observations([raw])
     facts.blocks = BackstopTracker.block_digests(raw)
-    facts.gkey = raw_group_key(raw, ref)
+    facts.gkey = encode_group_key(raw_group_key(raw, ref), chat_peer_tags(raw))
     facts.rbytes = sum(len(t.text) for t in raw.turns) + 2048
     if want_digest:
         from aitopsy.pipeline.incremental import raw_digest
@@ -570,6 +795,7 @@ def _pass3_build_batch(
 __all__ = [
     "CHUNK_MAX_BYTES",
     "CHUNK_MAX_CONVS",
+    "INDEPENDENT_BATCH_CONVS",
     "BatchPlanner",
     "ChatFacts",
     "_init_pass1_worker",
@@ -578,11 +804,15 @@ __all__ = [
     "_pass1_decode_chunk",
     "_pass2_normalize_group",
     "_pass3_build_batch",
+    "chat_peer_tags",
     "decode_chat",
+    "decode_group_key",
+    "encode_group_key",
     "load_raws",
     "make_pool",
     "mp_context",
     "plan_batches",
+    "plan_linked_batches",
     "raw_group_key",
     "resolve_workers",
 ]

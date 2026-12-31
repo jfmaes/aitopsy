@@ -165,8 +165,14 @@ def normalize_error(line: str) -> str:
     return out[:ERR_SIG_MAX]
 
 
+# Ignore zero counts in test summaries, keeping other errors on the same line.
+_ZERO_FAILED = re.compile(r"(?:^|[,;|=])\s*0\s+failed\b(?=\s*(?:$|[,;|=]))", re.I)
+
+
 def _is_error_line(line: str) -> bool:
-    return bool(_ERROR_LINE_RE.search(line)) and not _TRACEBACK_HEADER_RE.match(line)
+    if not _ERROR_LINE_RE.search(line) or _TRACEBACK_HEADER_RE.match(line):
+        return False
+    return "0" not in line or bool(_ERROR_LINE_RE.search(_ZERO_FAILED.sub(" ", line)))
 
 
 def error_signature(

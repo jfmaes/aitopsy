@@ -54,7 +54,7 @@ from aitopsy.sources._util import canonical, json_pointer, load_json, sha256_hex
 MAX_TOP_LEVEL_ENTRIES = 500
 # Names read from one drop folder before sorting (a larger folder is reported as a bound).
 MAX_LISTED_ENTRIES = 50_000
-# Signature-relevant member names collected below one unpacked folder (two levels deep).
+# Signature-relevant member names collected below one unpacked folder.
 MAX_DIR_NAMES = 2_000
 # Entries examined below one unpacked folder: the work bound of its inspection.
 MAX_DIR_ENTRIES = 20_000
@@ -80,6 +80,7 @@ MAX_PEEK_MEMBERS = 64
 MEMBER_CACHE_SIZE = 2
 _MEMBER_ERRORS = (OSError, ValueError, RecursionError)
 _NUMBERED = re.compile(r"-(\d+)\.json$", re.IGNORECASE)
+_STAGED = re.compile(r"snap-[0-9a-f]{20}")
 _K = TypeVar("_K", bound=Hashable)
 
 _KEY = r'(?<!\\)"{}"\s*:'
@@ -104,9 +105,14 @@ def peek_provider(path: str | os.PathLike[str], limit: int = PEEK_BYTES) -> str 
     """
     try:
         with open(path, "rb") as handle:
-            text = handle.read(limit).decode("utf-8", errors="replace")
+            return provider_from_peek(handle.read(limit))
     except OSError:
         return None
+
+
+def provider_from_peek(data: bytes) -> str | None:
+    """Apply the same JSON signatures to a bounded file or archive-member prefix."""
+    text = data.decode("utf-8", errors="replace")
     for provider, patterns in _PEEK_RES.items():
         if all(p.search(text) for p in patterns):
             return provider
@@ -171,7 +177,7 @@ class FolderListing:
 
 
 def folder_listing(root: Path, *, path_filter: PathFilter | None = None,
-                   max_depth: int = 2) -> FolderListing:
+                   max_depth: int | None = None) -> FolderListing:
     """Signature-relevant file names up to ``max_depth`` folders below ``root``.
 
     Breadth-first with names sorted per folder (deterministic). Folders and files the
@@ -180,6 +186,9 @@ def folder_listing(root: Path, *, path_filter: PathFilter | None = None,
     after :data:`MAX_DIR_NAMES` relevant names or :data:`MAX_DIR_ENTRIES` examined
     entries, with ``complete=False``.
     """
+    if max_depth is None:
+        # A staged Takeout member lives under files/Takeout/My Activity/Gemini Apps/.
+        max_depth = 4 if _STAGED.fullmatch(root.name) else 2
     admit = None if path_filter is None else path_filter.member_admitter(root)
     names: list[str] = []
     examined = 0
@@ -231,6 +240,10 @@ def dir_provider(root: Path, *, path_filter: PathFilter | None = None) -> str | 
         found = peek_provider(root / name)
         if found:
             return found
+    if _STAGED.fullmatch(root.name) and any(
+        name.lower().endswith("/threads.json") for name in jsons
+    ):
+        return "perplexity"
     if len(jsons) > MAX_PEEK_MEMBERS:
         more = "" if listing.complete else " or more"
         report_bound(root, f"this folder holds {len(jsons)}{more} JSON files and no export "
@@ -705,6 +718,7 @@ __all__ = [
     "parse_locator",
     "path_provider",
     "peek_provider",
+    "provider_from_peek",
     "resolve_identities",
     "signature_name",
 ]

@@ -10,18 +10,10 @@ flags are attached by the spine itself after registration.
 from __future__ import annotations
 
 from collections.abc import Callable
+from importlib import import_module
 from typing import Any
 
-from aitopsy.commands.bench_schedule import run_bench, run_schedule
-from aitopsy.commands.claim_audit import run_claim_audit
 from aitopsy.commands.curation_args import CURATION_HANDLERS
-from aitopsy.commands.import_cmd import run_import
-from aitopsy.commands.next_cmd import run_answer, run_next
-from aitopsy.commands.probe_doctor import run_doctor, run_probe
-from aitopsy.commands.proposals_apply import run_apply, run_proposals, run_revert
-from aitopsy.commands.run_work import run_execute, run_plan, run_work
-from aitopsy.commands.show_report import run_report, run_show
-from aitopsy.commands.verify_sync import run_sync, run_verify
 from aitopsy.commands.wave9_args import STDIO_HANDLERS, WAVE9_HANDLERS
 from aitopsy.config import InferenceConfig
 
@@ -30,6 +22,15 @@ ArgSpec = tuple[tuple[str, ...], dict[str, Any]]
 
 def _opt(*flags: str, **kwargs: Any) -> ArgSpec:
     return flags, kwargs
+
+
+def _lazy(module: str, name: str) -> Callable[..., dict[str, Any]]:
+    """Only import the selected command's implementation after parsing its arguments."""
+    def dispatch(args: Any, ctx: Any) -> dict[str, Any]:
+        return getattr(import_module(f"aitopsy.commands.{module}"), name)(args, ctx)
+
+    dispatch.__name__ = name
+    return dispatch
 
 
 def run_search(args: Any, ctx: Any) -> dict[str, Any]:
@@ -282,29 +283,29 @@ EXTRA_ARGS: dict[str, tuple[ArgSpec, ...]] = {
 }
 
 HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
-    "next": run_next,
-    "answer": run_answer,
-    "probe": run_probe,
-    "doctor": run_doctor,
-    "import-export": run_import,
-    "plan-run": run_plan,
-    "run": run_execute,
-    "work": run_work,
-    "show": run_show,
+    "next": _lazy("next_cmd", "run_next"),
+    "answer": _lazy("next_cmd", "run_answer"),
+    "probe": _lazy("probe_doctor", "run_probe"),
+    "doctor": _lazy("probe_doctor", "run_doctor"),
+    "import-export": _lazy("import_cmd", "run_import"),
+    "plan-run": _lazy("run_work", "run_plan"),
+    "run": _lazy("run_work", "run_execute"),
+    "work": _lazy("run_work", "run_work"),
+    "show": _lazy("show_report", "run_show"),
     "search": run_search,
     "review-loss": run_review_loss,
     "lessons": run_lessons,
     "review-repeats": run_review_repeats,
     "review-signals": run_review_signals,
-    "audit-claims": run_claim_audit,
-    "report": run_report,
-    "bench": run_bench,
-    "proposals": run_proposals,
-    "apply": run_apply,
-    "revert": run_revert,
-    "verify": run_verify,
-    "sync": run_sync,
-    "schedule": run_schedule,
+    "audit-claims": _lazy("claim_audit", "run_claim_audit"),
+    "report": _lazy("show_report", "run_report"),
+    "bench": _lazy("bench_schedule", "run_bench"),
+    "proposals": _lazy("proposals_apply", "run_proposals"),
+    "apply": _lazy("proposals_apply", "run_apply"),
+    "revert": _lazy("proposals_apply", "run_revert"),
+    "verify": _lazy("verify_sync", "run_verify"),
+    "sync": _lazy("verify_sync", "run_sync"),
+    "schedule": _lazy("bench_schedule", "run_schedule"),
     "carry-withdrawals": run_carry_withdrawals,
     "transcripts": run_transcripts,
     "transcripts-mcp": run_transcripts_mcp,
@@ -328,7 +329,7 @@ _PROTOCOL_HANDLERS: dict[str, Callable[..., int]] = {
 }
 
 
-def register_commands(subparsers: Any) -> None:
+def register_commands(subparsers: Any, *, only: str | None = None) -> None:
     """Register every planned command with its real handler (called by the CLI spine)."""
     from aitopsy.cli import PLANNED_COMMANDS  # local: the spine imports us lazily
 
@@ -336,6 +337,8 @@ def register_commands(subparsers: Any) -> None:
     if missing:  # pragma: no cover - guarded by tests
         raise RuntimeError(f"commands without handlers: {sorted(missing)}")
     for name, (help_text, specs) in PLANNED_COMMANDS.items():
+        if only is not None and name != only:
+            continue
         parser = subparsers.add_parser(name, help=help_text, description=help_text)
         for flags, kwargs in (*specs, *EXTRA_ARGS.get(name, ())):
             parser.add_argument(*flags, **kwargs)

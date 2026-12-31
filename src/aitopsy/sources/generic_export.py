@@ -44,6 +44,7 @@ from aitopsy.sources import _visibility as vis
 from aitopsy.sources import export_decoders as dec
 from aitopsy.sources._base import ARCHIVE_SUFFIXES, BaseAdapter, make_record
 from aitopsy.sources._exports import (
+    MAX_PEEK_MEMBERS,
     TRANSCRIPT_ENTRIES,
     TRANSCRIPT_SUFFIXES,
     archive_listing,
@@ -102,7 +103,13 @@ def _folder_has_main(path: Path, provider: str, path_filter: PathFilter | None) 
 
     def compute() -> bool:
         listing = folder_listing(path, path_filter=path_filter)
-        return any(dec.is_main_file(provider, rel) for rel in listing.names)
+        if any(dec.is_main_file(provider, rel) for rel in listing.names):
+            return True
+        # A staged single-file Takeout can be recognized by content under a new name.
+        jsons = [n for n in listing.names if n.lower().endswith(".json")]
+        return provider == "gemini" and any(
+            peek_provider(path / rel) == provider for rel in jsons[:MAX_PEEK_MEMBERS]
+        )
 
     key = ("main", os.path.normcase(os.path.abspath(path)), provider, id(path_filter))
     return memoized(key, compute)

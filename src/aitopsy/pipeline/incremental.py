@@ -45,7 +45,7 @@ from aitopsy.policy.taint import TaintLabel, lane_of
 from aitopsy.telemetry import board_event_facets
 
 _IN_SLICE = 400
-NORMALIZE_VERSION = "norm.v7"
+NORMALIZE_VERSION = "norm.v8"
 EVIDENCE_FINGERPRINT_VERSION = "evidence.v1"
 # Segment states that finish a conversation's extraction for unchanged evidence. Deferrals
 # (private, budget), user/restricted exclusions, quarantine and parse failures are

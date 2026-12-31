@@ -52,6 +52,7 @@ import re
 import shlex
 import shutil
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -621,7 +622,7 @@ def isolation_reason(
     or a part of it, out of its store.
     """
     facts = _isolation_facts(conv, workspaces, matcher, path_filter, refused, known, raws)
-    return _isolation_from_facts(facts, workspaces, path_filter)
+    return _isolation_from_facts(facts, workspaces, path_filter, matcher)
 
 
 def _isolation_facts(
@@ -647,7 +648,8 @@ def _isolation_facts(
     for workspace in workspaces:
         if any(path_filter.excludes(form) for form in path_forms(workspace)):
             ws_hits.append(R_PATH)
-        elif any(matcher.workspace_reason(form) is not None for form in path_forms(workspace)):
+        elif any(matcher.workspace_reason(form, check_git=False) is not None
+                 for form in path_forms(workspace)):
             ws_hits.append(R_WORKSPACE)
         else:
             ws_hits.append(None)
@@ -658,7 +660,8 @@ def _isolation_facts(
 
 
 def _isolation_from_facts(
-    facts: Sequence[Any], workspaces: Sequence[str], path_filter: PathFilter
+    facts: Sequence[Any], workspaces: Sequence[str], path_filter: PathFilter,
+    matcher: RestrictedMatcher,
 ) -> str | None:
     """:func:`isolation_reason` from :func:`_isolation_facts` and today's git checkouts."""
     pre, ws_hits, tools = facts
@@ -667,8 +670,11 @@ def _isolation_from_facts(
     for workspace, hit in zip(workspaces, ws_hits, strict=False):
         if hit:
             return str(hit)
-        main, _remotes = git_identity(workspace)  # a worktree of an excluded checkout
-        if main and any(path_filter.excludes(form) for form in path_forms(main)):
+        main, remotes = git_identity(workspace)
+        if main and any(path_filter.excludes(form) or matcher.match_path(form)
+                        for form in path_forms(main)):
+            return R_WORKSPACE
+        if any(matcher.match_remote(url) for url in remotes):
             return R_WORKSPACE
     if tools:
         return str(tools)
@@ -1673,6 +1679,7 @@ class _Batch:
     key: str = ""  # cache key ("": no cache)
     convs: list[_Conv] = field(default_factory=list)
     clean: bool = False  # its normalization comes from the cache
+    failed: bool = False
 
 
 @dataclass(slots=True)
@@ -1684,12 +1691,15 @@ class _RunCache:
     prior_batches: set[str]
     outputs: dict[tuple[str, str], tuple[str, bool, dict[str, Any]]]
     started_ns: int
+    warm: bool = False
     stores: list[StoreEntry] = field(default_factory=list)
     batches: dict[str, list[dict[str, Any]] | None] = field(default_factory=dict)
     materialize: Callable[[set[str]], None] | None = None
     reread: int = 0  # chats read again only because a batch needed them
     stores_reused: int = 0
     members_read: int = 0
+    batch_failed: bool = False
+    unsettled_stores: set[str] = field(default_factory=set)
 
 
 def _codex_history_workspaces(stores: Sequence[StoreEntry]) -> dict[str, str]:
@@ -1821,7 +1831,7 @@ def _convs_of_batch(
             natives=natives, models=models,
             no_model=missing and aid not in _HOSTED_ONLY_STORES,
             marked=_workspaces_marked(workspaces, known, ws_seen) or marked_text,
-            isolated=_isolation_from_facts(iso_facts, workspaces, path_filter),
+            isolated=_isolation_from_facts(iso_facts, workspaces, path_filter, matcher),
             copy_of=conv.duplicate.lineage_of if conv.duplicate is not None else None,
             fork_of=conv.lineage.of if conv.lineage is not None else None,
             replies=_replies(conv),
@@ -1848,7 +1858,8 @@ def _conv_facts(item: _Conv) -> dict[str, Any]:
 
 
 def _conv_from_facts(
-    facts: Mapping[str, Any], path_filter: PathFilter, known: dict[str, bool],
+    facts: Mapping[str, Any], matcher: RestrictedMatcher, path_filter: PathFilter,
+    known: dict[str, bool],
     ws_seen: dict[str, list[Any] | None],
 ) -> _Conv:
     """A cached conversation, with today's markers and git checkouts applied."""
@@ -1859,7 +1870,7 @@ def _conv_from_facts(
         natives=[(str(a), str(n)) for a, n in facts["natives"]], models=list(facts["models"]),
         no_model=bool(facts["no_model"]),
         marked=_workspaces_marked(workspaces, known, ws_seen) or bool(facts["marked_text"]),
-        isolated=_isolation_from_facts(iso_facts, workspaces, path_filter),
+        isolated=_isolation_from_facts(iso_facts, workspaces, path_filter, matcher),
         copy_of=facts["copy_of"], fork_of=facts["fork_of"],
         replies=frozenset(facts["replies"]), marked_text=bool(facts["marked_text"]),
         iso_facts=iso_facts, conv_key=str(facts.get("conv_key") or ""),
@@ -1878,6 +1889,7 @@ def _collect(
     workers: int = 1,
     ws_seen: dict[str, list[Any] | None] | None = None,
     run_cache: _RunCache | None = None,
+    scan_ctx: _ScanContext | None = None,
 ) -> tuple[
     list[_Conv],
     list[tuple[tuple[str, str], tuple[str, str]]],
@@ -1903,23 +1915,30 @@ def _collect(
     from aitopsy.sources import discover_all
     from aitopsy.transcripts_parallel import (
         RECOVERED,
-        BatchPlanner,
         ChatFacts,
         bind_history,
         decode_chat,
         load_raws,
+        plan_linked_batches,
         read_records,
     )
 
-    adapters = {k: v for k, v in discover_all().items() if k in sources}
-    found = discovery_roots(config, roots)
-    path_filter = configured_filter(found, config)  # what decides isolation, in any mode
+    if scan_ctx is not None:
+        adapters = scan_ctx.adapters
+        found = scan_ctx.found
+        path_filter = scan_ctx.path_filter
+        report = scan_ctx.report
+    else:
+        adapters = {k: v for k, v in discover_all().items() if k in sources}
+        found = discovery_roots(config, roots)
+        path_filter = configured_filter(found, config)  # what decides isolation, in any mode
     everything = PathFilter(include=path_filter.include, restricted=None,
                             anchors=path_filter.anchors)
-    # In hidden mode the stores are found and read without the exclusions; a conversation
-    # the exclusions would have changed in any way is isolated below.
-    report = scan(found, adapters.values(), config=config,
-                  path_filter=everything if isolated in ("hidden", "open") else None)
+    if scan_ctx is None:
+        # In hidden mode the stores are found and read without the exclusions; a conversation
+        # the exclusions would have changed in any way is isolated below.
+        report = scan(found, adapters.values(), config=config,
+                      path_filter=everything if isolated in ("hidden", "open") else None)
     matcher = matcher_for(config)
     if report.truncated or report.issues:
         summary.complete = False
@@ -1968,6 +1987,21 @@ def _collect(
             summary.issues.append(f"{cand.adapter_id}: snapshot failed ({type(exc).__name__})")
             return None
 
+    def opaque_diagnostics(cand: Any, unread: Sequence[str]) -> bool:
+        # Undecodable blobs have no chat references in either snapshot. Filesystem
+        # failures still leave the source unsettled.
+        return (cand.adapter_id == "antigravity"
+                and cand.kind in ("protobuf_dir", "protobuf")
+                and all(": filesystem error (" not in str(u) for u in unread))
+
+    def unsettled_metadata(store_id: str | None = None) -> None:
+        # An empty link list or exclusion digest after a read failure is not a
+        # source fact. Omit only that store from the saved source cache until a
+        # healthy retry while preserving unrelated healthy stores.
+        summary.complete = False
+        if run_cache is not None and store_id:
+            run_cache.unsettled_stores.add(store_id)
+
     def strict_for(cand: Any, adapter: Any, rels: Sequence[str] | None = None,
                    ) -> dict[str, str] | None:
         """What each chat reads as with the exclusions in force (``None``: as read).
@@ -1987,17 +2021,25 @@ def _collect(
         adapter.set_path_filter(path_filter)
         try:
             taken = snapshot(cand, adapter, "strict", rels)
-            if taken is not None:
-                snap, listing = taken
-                refs = listing.chats if rels is None else listing[0]
-                if hasattr(adapter, "open_snapshot_cache"):
-                    adapter.open_snapshot_cache(snap)
-                for ref in refs:
-                    if str(ref.native_id).startswith("history:"):
-                        continue
-                    observed = read_records(adapter, snap, ref, config)
-                    if observed is not None:
-                        digests[str(ref.native_id)] = digest_records(observed[0], ref)
+            if taken is None:
+                unsettled_metadata(cand.store_id)
+                return digests
+            snap, listing = taken
+            refs, unread = (listing.chats, listing.unreadable) if rels is None else listing
+            if unread and not opaque_diagnostics(cand, unread):
+                unsettled_metadata(cand.store_id)
+                summary.issues.append(f"{cand.adapter_id}: incomplete strict snapshot")
+            if hasattr(adapter, "open_snapshot_cache"):
+                adapter.open_snapshot_cache(snap)
+            for ref in refs:
+                if str(ref.native_id).startswith("history:"):
+                    continue
+                observed = read_records(adapter, snap, ref, config)
+                if observed is None:
+                    unsettled_metadata(cand.store_id)
+                    summary.issues.append(f"{cand.adapter_id}: strict chat read failed")
+                else:
+                    digests[str(ref.native_id)] = digest_records(observed[0], ref)
         finally:
             if hasattr(adapter, "close_snapshot_cache"):
                 adapter.close_snapshot_cache()
@@ -2093,21 +2135,23 @@ def _collect(
         return out
 
     def _store_sig(cand: Any, adapter: Any) -> list[Any] | None:
-        sig = _fast_store_sig(cand.path, cand.kind, admit=adapter.member_filter(cand.path))
+        sig = scan_ctx.sig_by_store.get(cand.store_id) if scan_ctx is not None else None
+        if sig is None:
+            sig = _fast_store_sig(cand.path, cand.kind, admit=adapter.member_filter(cand.path))
         newest = 0 if sig is None else (sig[3] if sig[0] == "dir" else max(sig[2], sig[4]))
         if sig is None or started_ns - int(newest or 0) < _RECENT_NS:
             return None  # still changing: never trusted by the next run
         return sig
 
-    def member_links(adapter: Any, snap: Any, rel: str) -> list[list[str]]:
+    def member_links(adapter: Any, snap: Any, rel: str, store_id: str) -> list[list[str]]:
         try:
             found_links = adapter.member_links(snap, rel)
-        except (AitopsyError, OSError, ValueError, KeyError, TypeError):
-            summary.complete = False
+            return [[str(e.get("src_native_id")), str(e.get("dst_native_id")), str(e.get("kind"))]
+                    for e in found_links if isinstance(e, Mapping)]
+        except (AitopsyError, OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            unsettled_metadata(store_id)
             summary.issues.append(f"{adapter.adapter_id}: links could not be read")
             return []
-        return [[str(e.get("src_native_id")), str(e.get("dst_native_id")), str(e.get("kind"))]
-                for e in found_links if isinstance(e, Mapping)]
 
     def read_store(rank: int, cand: Any, adapter: Any) -> StoreEntry | None:
         """Pass 1 of one store; its chats' facts in manifest order and its batches."""
@@ -2130,6 +2174,10 @@ def _collect(
         plan: list[tuple[Any, ChatFacts | None, str]] = []  # (ref, cached facts, member)
         edges: list[list[str]] = []
         index_hints: dict[str, str] = {}
+        plan_fps: dict[int, str] = {}
+        member_unread = False
+        grouped_members = False
+        cur_by_group: dict[str, list[str]] = {}
         if not member_mode:
             sig = _store_sig(cand, adapter) if run_cache is not None else None
             if old is not None and old.mode == "whole" and old.sig is not None \
@@ -2155,17 +2203,13 @@ def _collect(
                             index_hints[key] = ""
             unread = manifest.unreadable
             if unread:
-                is_opaque_pb = (
-                    aid == "antigravity"
-                    and cand.kind in ("protobuf_dir", "protobuf")
-                    and all(": filesystem error (" not in str(u) for u in unread)
-                )
-                if is_opaque_pb:
+                if opaque_diagnostics(cand, unread):
                     entry.opaque += len(unread)
                     entry.notes.append(
                         f"antigravity: {len(unread)} opaque/diagnostic protobuf blob(s) skipped"
                     )
                 else:
+                    entry.sig = None
                     summary.unreadable += len(unread)
                     summary.complete = False
                     summary.issues.append(f"{aid}: {len(unread)} unreadable chat(s)")
@@ -2175,27 +2219,72 @@ def _collect(
             for src, dst, lkind in plinks.collect_links(adapter, snap, holder):
                 edges.append([src, dst, lkind])
             if holder.issues:
-                summary.complete = False
+                entry.sig = None
+                unsettled_metadata(cand.store_id)
                 summary.issues.append(f"{aid}: links could not be read")
+            sql_fps: dict[str, str] | None = None
+            old_by_id: dict[tuple[str, str], tuple[ChatFacts, str]] = {}
+            if run_cache is not None and cand.kind == "sqlite":
+                sql_fps = adapter.sqlite_chat_fingerprints(snap)
+                if (sql_fps is not None and old is not None and old.mode == "whole"
+                        and old.chat_fps and strict_map is None and not index_hints):
+                    old_by_id = {
+                        (f.native_id, f.locator): (f, old.chat_fps.get(pos, ""))
+                        for pos, f in enumerate(old.chats)
+                    }
             for ref in manifest.chats:
                 if str(ref.native_id).startswith("history:"):
                     entry.prompt_logs += 1  # a log of prompts, not a conversation
+                    continue
+                fp = sql_fps.get(str(ref.native_id), "") if sql_fps is not None else ""
+                if fp:
+                    plan_fps[len(plan)] = fp
+                hit = old_by_id.get((str(ref.native_id), str(ref.locator)))
+                if (fp and hit is not None and hit[1] == fp
+                        and hit[0].state != "unreadable" and not hit[0].refused):
+                    plan.append((ref, hit[0], ""))
+                    retained_snaps.setdefault(cand.store_id, (snap, manifest))
                 else:
                     plan.append((ref, None, ""))
         else:
-            try:
-                listing = adapter.list_members(cand.path)
-                stats = {rel: os.stat(path) for rel, path in listing}
-            except OSError as exc:
-                summary.complete = False
-                summary.issues.append(f"{aid}: snapshot failed ({type(exc).__name__})")
-                return None
+            mstats = scan_ctx.member_stats.get(cand.store_id) if scan_ctx is not None else None
+            if mstats is not None:
+                listing = [(rel, path) for rel, path, _st in mstats]
+                stats = {rel: st for rel, _path, st in mstats}
+            else:
+                try:
+                    listing = adapter.list_members(cand.path)
+                    stats = {rel: os.stat(path) for rel, path in listing}
+                except OSError as exc:
+                    summary.complete = False
+                    summary.issues.append(f"{aid}: snapshot failed ({type(exc).__name__})")
+                    return None
             old_members = old.members if old is not None and old.mode == "member" else {}
             cached = {(f.member, f.native_id): f for f in old.chats} \
                 if old is not None and old.mode == "member" else {}
-            changed = [rel for rel, _p in listing
-                       if (m := old_members.get(rel)) is None or m.size < 0
-                       or (m.size, m.mtime_ns) != (stats[rel].st_size, stats[rel].st_mtime_ns)]
+            grouped_members = any(adapter.member_group(rel) is not None for rel, _p in listing)
+            if grouped_members:
+                def _grp(rel: str) -> str:
+                    return adapter.member_group(rel) or rel
+
+                old_by_group: dict[str, set[str]] = {}
+                for orel in old_members:
+                    old_by_group.setdefault(_grp(orel), set()).add(orel)
+                for rel, _p in listing:
+                    cur_by_group.setdefault(_grp(rel), []).append(rel)
+                dirty_groups = {
+                    g for g, grels in cur_by_group.items()
+                    if set(grels) != old_by_group.get(g) or any(
+                        (m := old_members.get(r)) is None or not _member_matches(m, stats[r])
+                        for r in grels
+                    )
+                }
+                changed = [rel for rel, _p in listing if _grp(rel) in dirty_groups]
+            else:
+                dirty_groups = set()
+                changed = [rel for rel, _p in listing
+                           if (m := old_members.get(rel)) is None
+                           or not _member_matches(m, stats[rel])]
             fresh_refs: dict[str, list[Any]] = {}
             strict_map: dict[str, str] | None = None
             if changed:
@@ -2205,6 +2294,7 @@ def _collect(
                     return None
                 snap, (refs, unread) = taken
                 if unread:
+                    member_unread = True
                     summary.unreadable += len(unread)
                     summary.complete = False
                     summary.issues.append(f"{aid}: {len(unread)} unreadable chat(s)")
@@ -2213,48 +2303,74 @@ def _collect(
                 if hasattr(adapter, "open_snapshot_cache"):
                     adapter.open_snapshot_cache(snap)
                 if run_cache is not None:
-                    run_cache.members_read += len(changed)
+                    run_cache.members_read += len(dirty_groups) if grouped_members else len(changed)
             changed_set = set(changed)
             entry.dirty = bool(changed) or len(listing) != len(old_members)
             unique: dict[str, tuple[Any, str]] = {}
-            for rel, _p in listing:
-                st_rel = stats[rel]
-                if rel in changed_set:
-                    member_refs = fresh_refs.get(rel, [])
-                    try:
-                        after = os.stat(_p)
-                        steady = (after.st_size, after.st_mtime_ns) == (
-                            st_rel.st_size, st_rel.st_mtime_ns)
-                    except OSError:
-                        steady = False
-                    recent = started_ns - st_rel.st_mtime_ns < _RECENT_NS
-                    entry.members[rel] = MemberEntry(
-                        rel, st_rel.st_size if steady and not recent else -1,
-                        st_rel.st_mtime_ns,
-                        [[str(r.native_id), str(r.locator), r.title, r.project_hint]
-                         for r in member_refs],
-                        member_links(adapter, snap, rel),
-                    )
-                else:
-                    entry.members[rel] = old_members[rel]
-                    member_refs = [
-                        NativeChatRef(store_id=cand.store_id, snapshot_id="", native_id=n,
-                                      locator=loc, title=title, project_hint=hint)
-                        for n, loc, title, hint in old_members[rel].refs
-                    ]
-                for ref in member_refs:
-                    native = str(ref.native_id)
-                    prev = unique.get(native)
-                    # Match CodexAdapter.list_chats: a placeholder loses to a real rollout.
-                    if prev is None or (
-                        aid == "codex" and not stats[prev[1]].st_size and st_rel.st_size
-                    ):
-                        unique[native] = (ref, rel)
-                edges.extend(entry.members[rel].links)
+            if grouped_members:
+                path_by_rel = {rel: _p for rel, _p in listing}
+                for g, grels in sorted(cur_by_group.items()):
+                    if g in dirty_groups:
+                        member_refs = fresh_refs.get(g, [])
+                        for pos_r, rel in enumerate(grels):
+                            st_rel = stats[rel]
+                            steady = _steady(path_by_rel[rel], st_rel)
+                            recent = started_ns - st_rel.st_mtime_ns < _RECENT_NS
+                            settled = steady and not recent and not member_unread
+                            entry.members[rel] = MemberEntry(
+                                rel, st_rel.st_size if settled else -1,
+                                st_rel.st_mtime_ns,
+                                [[str(r.native_id), str(r.locator), r.title, r.project_hint]
+                                 for r in member_refs] if pos_r == 0 else [],
+                                identity=_file_identity(st_rel),
+                            )
+                    else:
+                        member_refs = []
+                        for rel in grels:
+                            entry.members[rel] = old_members[rel]
+                            member_refs.extend(
+                                NativeChatRef(store_id=cand.store_id, snapshot_id="", native_id=n,
+                                              locator=loc, title=title, project_hint=hint)
+                                for n, loc, title, hint in old_members[rel].refs
+                            )
+                    for ref in member_refs:
+                        unique.setdefault(str(ref.native_id), (ref, g))
+            else:
+                for rel, _p in listing:
+                    st_rel = stats[rel]
+                    if rel in changed_set:
+                        member_refs = fresh_refs.get(rel, [])
+                        steady = _steady(_p, st_rel)
+                        recent = started_ns - st_rel.st_mtime_ns < _RECENT_NS
+                        settled = steady and not recent and not member_unread
+                        entry.members[rel] = MemberEntry(
+                            rel, st_rel.st_size if settled else -1,
+                            st_rel.st_mtime_ns,
+                            [[str(r.native_id), str(r.locator), r.title, r.project_hint]
+                             for r in member_refs],
+                            member_links(adapter, snap, rel, cand.store_id),
+                            identity=_file_identity(st_rel),
+                        )
+                    else:
+                        entry.members[rel] = old_members[rel]
+                        member_refs = [
+                            NativeChatRef(store_id=cand.store_id, snapshot_id="", native_id=n,
+                                          locator=loc, title=title, project_hint=hint)
+                            for n, loc, title, hint in old_members[rel].refs
+                        ]
+                    for ref in member_refs:
+                        native = str(ref.native_id)
+                        prev = unique.get(native)
+                        # Match CodexAdapter.list_chats: a placeholder loses to a real rollout.
+                        if prev is None or (
+                            aid == "codex" and not stats[prev[1]].st_size and st_rel.st_size
+                        ):
+                            unique[native] = (ref, rel)
+                    edges.extend(entry.members[rel].links)
             for ref, rel in sorted(unique.values(), key=lambda rr: adapter.manifest_order(rr[0])):
                 if str(ref.native_id).startswith("history:"):
                     entry.prompt_logs += 1
-                elif rel in changed_set:
+                elif rel in (dirty_groups if grouped_members else changed_set):
                     plan.append((ref, None, rel))
                 elif (facts := cached.get((rel, str(ref.native_id)))) is not None:
                     plan.append((ref, facts, rel))
@@ -2273,8 +2389,9 @@ def _collect(
         decoded: dict[int, tuple[ChatFacts, Any]] = {}
         if workers > 1 and len(todo) >= 48:
             decoded = _decode_all(rank, cand, adapter, snap, todo, strict_map)
-        planner = BatchPlanner()
         open_raws: dict[int, Any] = {}
+        readable_items: list[tuple[int, ChatFacts]] = []
+        store_ram_bytes = 0
 
         def close(grp: list[int]) -> None:
             if all(p in open_raws for p in grp):
@@ -2304,8 +2421,18 @@ def _collect(
                         not admit("/".join(parts[:n])) for n in range(1, len(parts) + 1)
                     )
                 )
+            if pos in plan_fps and facts.state != "unreadable":
+                entry.chat_fps[pos] = plan_fps[pos]
             entry.chats.append(facts)
             if facts.state == "unreadable":
+                if entry.mode == "member":
+                    bad_rels = (cur_by_group.get(facts.member, []) if grouped_members
+                                else [facts.member])
+                    for bad_rel in bad_rels:
+                        if bad_rel in entry.members:
+                            entry.members[bad_rel].size = -1
+                else:
+                    entry.sig = None
                 if facts.gap_candidate:
                     summary.codex_gap_candidates.append(facts.gap_candidate)
                 summary.unreadable += 1
@@ -2315,11 +2442,20 @@ def _collect(
             if not facts.readable:
                 continue
             if raw is not None:
+                if not isinstance(raw, Path):
+                    if use_spill:
+                        raw = _spill_list([raw])
+                    else:
+                        store_ram_bytes += facts.rbytes
+                        if ram_bytes + store_ram_bytes > _IN_MEM_BUDGET:
+                            _ensure_raw_spill()
+                            for open_pos, open_raw in list(open_raws.items()):
+                                if not isinstance(open_raw, Path):
+                                    open_raws[open_pos] = _spill_list([open_raw])
+                            raw = _spill_list([raw])
                 open_raws[pos] = raw
-            done = planner.add(pos, facts.gkey, facts.rbytes)
-            if done is not None:
-                close(done)
-        for grp in planner.finish():
+            readable_items.append((pos, facts))
+        for grp in plan_linked_batches(readable_items, edges):
             close(grp)
         return entry
 
@@ -2331,11 +2467,24 @@ def _collect(
         cand = next(c for _r, c, _a in ready if c.store_id == entry.store_id)
         adapter = adapters[entry.adapter_id]
         want = {pos: entry.chats[pos] for pos in positions}
-        rels = sorted({f.member for f in want.values()}) if entry.mode == "member" else None
-        taken = snapshot(cand, adapter, "again", rels)
-        if taken is None:
-            raise _CacheStale
-        snap, listing = taken
+        if entry.mode == "member":
+            want_members = {f.member for f in want.values()}
+            if any(adapter.member_group(r) is not None for r in entry.members):
+                rels = sorted(
+                    r for r in entry.members if (adapter.member_group(r) or r) in want_members
+                )
+            else:
+                rels = sorted(want_members)
+        else:
+            rels = None
+        retained = retained_snaps.get(entry.store_id) if entry.mode == "whole" else None
+        if retained is not None:
+            snap, listing = retained
+        else:
+            taken = snapshot(cand, adapter, "again", rels)
+            if taken is None:
+                raise _CacheStale
+            snap, listing = taken
         refs = listing.chats if rels is None else listing[0]
         by_key = {(str(r.locator) if rels is not None else "", str(r.native_id)): r
                   for r in refs}
@@ -2365,6 +2514,7 @@ def _collect(
         return out
 
     known: dict[str, bool] = {}  # paths of tool calls already checked in this run
+    retained_snaps: dict[str, tuple[Any, Any]] = {}
     try:
         for rank, cand, adapter in ready:
             try:
@@ -2373,7 +2523,14 @@ def _collect(
                 if hasattr(adapter, "close_snapshot_cache"):
                     adapter.close_snapshot_cache()
                 if (scratch / "all").exists():
-                    _discard(scratch / "all")
+                    if not retained_snaps:
+                        _discard(scratch / "all")
+                    else:
+                        keep_paths = [Path(s.path).resolve() for s, _m in retained_snaps.values()]
+                        for child in (scratch / "all").iterdir():
+                            c_res = child.resolve()
+                            if not any(kp.is_relative_to(c_res) for kp in keep_paths):
+                                _discard(child)
             if entry is None:
                 continue
             stores.append(entry)
@@ -2388,11 +2545,11 @@ def _collect(
                         copy_links.append(((entry.adapter_id, src), (entry.adapter_id, dst)))
                     if lkind == "wrapper":
                         wrapper_links.append(((entry.adapter_id, src), dst))
-                planner = BatchPlanner()
-                for pos, f in enumerate(entry.chats):
-                    if f.readable and (done := planner.add(pos, f.gkey, f.rbytes)):
-                        batches.append(_Batch(entry, rank, done))
-                batches.extend(_Batch(entry, rank, grp) for grp in planner.finish())
+                readable_items = [(pos, f) for pos, f in enumerate(entry.chats) if f.readable]
+                batches.extend(
+                    _Batch(entry, rank, grp)
+                    for grp in plan_linked_batches(readable_items, entry.links)
+                )
             for f in entry.chats:
                 if f.readable:
                     summary.read += 1
@@ -2466,6 +2623,9 @@ def _collect(
                                     key=lambda r: r[0])
             for idx, convs_chunk, err_msg, seen_chunk in p2_results:
                 if err_msg:
+                    dirty[idx].failed = True
+                    if run_cache is not None:
+                        run_cache.batch_failed = True
                     summary.complete = False
                     summary.issues.append(err_msg)
                 for ws, seen_entry in seen_chunk.items():
@@ -2492,6 +2652,9 @@ def _collect(
                         segment_turns=config.sources.segment_turns,
                         hosts=False, secrets=False, skip_secret_scan=True)
                 except (AitopsyError, ValueError) as exc:
+                    b.failed = True
+                    if run_cache is not None:
+                        run_cache.batch_failed = True
                     summary.complete = False
                     summary.issues.append(f"{b.store.adapter_id}: {type(exc).__name__} in a group")
                     continue
@@ -2506,17 +2669,24 @@ def _collect(
                 facts_list = run_cache.cache.batch(b.key)
                 if facts_list is None:
                     raise _CacheStale
-                b.convs = [_conv_from_facts(f, path_filter, known, ws_seen) for f in facts_list]
+                b.convs = [
+                    _conv_from_facts(f, matcher, path_filter, known, ws_seen) for f in facts_list
+                ]
             for item in b.convs:
                 item.batch_key = b.key
             out.extend(b.convs)
-            if run_cache is not None:
+            if (
+                run_cache is not None
+                and not b.failed
+                and b.store.store_id not in run_cache.unsettled_stores
+            ):
                 run_cache.batches[b.key] = None if b.clean else [_conv_facts(i) for i in b.convs]
     finally:
         for b in batches:
             _drop_payload(b.payload)
             for raw_or_path in b.partial.values():
                 _drop_payload(raw_or_path)
+        retained_snaps.clear()
         for adapter in adapters.values():
             if hasattr(adapter, "close_snapshot_cache"):
                 adapter.close_snapshot_cache()
@@ -2687,6 +2857,29 @@ def _skipped(reason: str, out_dir: Path, machine: str) -> dict[str, Any]:
             "generations": {OPEN: None, HIDDEN: None}}
 
 
+def _file_identity(st: os.stat_result) -> str:
+    """Distinguish replacements and in-place rewrites even with restored mtime.
+
+    POSIX ctime is a metadata change clock. On Windows it can be creation time,
+    so include it alongside the file index and volume, never as the only key.
+    """
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+
+
+def _member_matches(member: MemberEntry, st: os.stat_result) -> bool:
+    return (member.size == st.st_size and member.mtime_ns == st.st_mtime_ns
+            and member.identity == _file_identity(st))
+
+
+def _steady(path: Path, before: os.stat_result) -> bool:
+    try:
+        after = os.stat(path)
+    except OSError:
+        return False
+    return (before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
+            and _file_identity(before) == _file_identity(after))
+
+
 def _fast_store_sig(
     path_str: str, kind: str, *, admit: Callable[[str], bool] | None = None
 ) -> list[Any] | None:
@@ -2703,30 +2896,11 @@ def _fast_store_sig(
                 st.st_mtime_ns,
                 wst.st_size if wst else 0,
                 wst.st_mtime_ns if wst else 0,
+                _file_identity(st),
+                _file_identity(wst) if wst else None,
             ]
         if p.is_dir():
-            count = 0
-            total_size = 0
-            max_mtime = 0
-            stack: list[tuple[str, str]] = [(str(p), "")]
-            while stack:
-                dirpath, prefix = stack.pop()
-                with os.scandir(dirpath) as it:
-                    for entry in it:
-                        rel = prefix + entry.name
-                        if admit is not None and not admit(rel):
-                            continue
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append((entry.path, rel + "/"))
-                        elif entry.is_file(follow_symlinks=False):
-                            fst = entry.stat(follow_symlinks=False)
-                            count += 1
-                            total_size += fst.st_size
-                            if fst.st_mtime_ns > max_mtime:
-                                max_mtime = fst.st_mtime_ns
-            return ["dir", count, total_size, max_mtime]
+            return _fast_dir_sig_and_members(path_str, admit=admit, patterns=None)[0]
     except OSError:
         return None
     return None
@@ -2735,20 +2909,24 @@ def _fast_store_sig(
 def _code_policy_sig() -> str:
     """Stat digest of every Python module under ``aitopsy`` so any rule/adapter edit busts cache."""
     pkg_root = Path(__file__).resolve().parent
+    root_prefix = os.path.join(pkg_root, "")
     h = hashlib.sha256()
     rows: list[tuple[str, int, int]] = []
     try:
         for dirpath, dirnames, filenames in os.walk(pkg_root):
             dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            # Keep trailing separators so the package root yields an empty relative prefix.
+            dir_prefix = os.path.join(dirpath, "")
+            rel_prefix = dir_prefix.removeprefix(root_prefix).replace(os.sep, "/")
             for fn in sorted(filenames):
                 if not fn.endswith(".py"):
                     continue
-                fp = Path(dirpath) / fn
+                rel = rel_prefix + fn
                 try:
-                    st = fp.stat()
-                    rows.append((fp.relative_to(pkg_root).as_posix(), st.st_size, st.st_mtime_ns))
+                    st = os.stat(dir_prefix + fn)
+                    rows.append((rel, st.st_size, st.st_mtime_ns))
                 except OSError:
-                    rows.append((fp.relative_to(pkg_root).as_posix(), -1, -1))
+                    rows.append((rel, -1, -1))
     except OSError:
         return ""
     rows.sort()
@@ -2759,22 +2937,29 @@ def _code_policy_sig() -> str:
 
 def _lane_md_stats(root: Path) -> list[list[Any]] | None:
     """Sorted ``[rel_posix, size, mtime_ns]`` for every non-telemetry file below ``root``."""
-    if not root.exists():
-        return []
-    if not root.is_dir() or root.is_symlink():
-        return None
     rows: list[list[Any]] = []
+    stack = [(str(root), "")]
     try:
-        for folder, _dirs, names in os.walk(root, followlinks=False):
-            here = Path(folder)
-            for name in names:
-                if here == root and name in _TELEMETRY_INTERNAL:
-                    continue
-                path = here / name
-                if path.is_symlink():
-                    return None
-                st = path.stat()
-                rows.append([path.relative_to(root).as_posix(), st.st_size, st.st_mtime_ns])
+        while stack:
+            folder, prefix = stack.pop()
+            # Check queued directories just before opening them. Only an absent root is empty.
+            try:
+                directory = os.lstat(folder)
+            except FileNotFoundError:
+                return None if prefix else []
+            if not stat.S_ISDIR(directory.st_mode) or getattr(directory, "st_reparse_tag", 0):
+                return None
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((entry.path, prefix + entry.name + "/"))
+                        continue
+                    st = os.lstat(entry.path)
+                    if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o444:
+                        return None
+                    if not prefix and entry.name in _TELEMETRY_INTERNAL:
+                        continue
+                    rows.append([prefix + entry.name, st.st_size, st.st_mtime_ns])
     except OSError:
         return None
     rows.sort(key=lambda r: r[0])
@@ -2787,7 +2972,67 @@ def _workspace_policy_state(workspaces: Iterable[str]) -> dict[str, list[Any]]:
     return {ws: _workspace_state_entry(ws, cache) for ws in sorted(set(workspaces))}
 
 
-def _fast_mirror_fingerprint(
+@dataclass(slots=True)
+class _ScanContext:
+    """Reusable single-pass discovery and stat snapshot shared by fast-path and Pass 1."""
+
+    adapters: dict[str, Any]
+    found: Any
+    path_filter: PathFilter
+    report: Any
+    sig_by_store: dict[str, list[Any]]
+    member_stats: dict[str, list[tuple[str, Path, os.stat_result]]]
+
+
+def _fast_dir_sig_and_members(
+    path_str: str,
+    *,
+    admit: Callable[[str], bool] | None,
+    patterns: Sequence[str] | None,
+) -> tuple[list[Any] | None, list[tuple[str, Path, os.stat_result]] | None]:
+    """Compute dir fast-path sig and optionally collect matching member stats in one walk."""
+    from aitopsy.snapshot.jsonl_freeze import rel_matches
+
+    p = Path(path_str)
+    if not p.is_dir():
+        return None, None
+    entries: list[tuple[str, int, int, str]] = []
+    count = 0
+    total_size = 0
+    max_mtime = 0
+    members: list[tuple[str, Path, os.stat_result]] | None = [] if patterns is not None else None
+    stack: list[tuple[str, str]] = [(str(p), "")]
+    try:
+        while stack:
+            dirpath, prefix = stack.pop()
+            with os.scandir(dirpath) as it:
+                for entry in it:
+                    rel = prefix + entry.name
+                    if admit is not None and not admit(rel):
+                        continue
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append((entry.path, rel + "/"))
+                    elif entry.is_file(follow_symlinks=False):
+                        fst = entry.stat(follow_symlinks=False)
+                        count += 1
+                        total_size += fst.st_size
+                        entries.append((rel, fst.st_size, fst.st_mtime_ns, _file_identity(fst)))
+                        if fst.st_mtime_ns > max_mtime:
+                            max_mtime = fst.st_mtime_ns
+                        if members is not None and rel_matches(rel, patterns):
+                            members.append((rel, Path(entry.path), fst))
+    except OSError:
+        return None, None
+    if members is not None:
+        members.sort(key=lambda t: t[0])
+    entries.sort()
+    digest = hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
+    return ["dir", count, total_size, max_mtime, digest], members
+
+
+def _scan_mirror_state(
     config: AitopsyConfig,
     roots: Sequence[Path] | None,
     rules: HideRules,
@@ -2796,8 +3041,10 @@ def _fast_mirror_fingerprint(
     sources: Sequence[str],
     policy: IsolationPolicy,
     detail: str,
-) -> tuple[str, list[dict[str, Any]] | None]:
-    """Compute a deterministic config + store-stat fingerprint for incremental fast-path."""
+    *,
+    collect_members: bool = False,
+) -> tuple[str, list[dict[str, Any]] | None, _ScanContext]:
+    """Discover stores once, compute fast-path fingerprint, and retain reusable stats."""
     from aitopsy.pipeline.ingest import discovery_roots
     from aitopsy.sources import discover_all
 
@@ -2813,9 +3060,13 @@ def _fast_mirror_fingerprint(
         config=config,
         path_filter=everything if policy.isolated in ("hidden", "open") else None,
     )
+    sig_by_store: dict[str, list[Any]] = {}
+    member_stats: dict[str, list[tuple[str, Path, os.stat_result]]] = {}
+    ctx = _ScanContext(adapters, found, path_filter, report, sig_by_store, member_stats)
     if report.truncated or report.issues:
-        return "", None
+        return "", None, ctx
     store_sigs: list[dict[str, Any]] = []
+    incomplete = False
     for cand in report.candidates:
         if cand.status is StoreStatus.EMPTY:
             continue
@@ -2826,22 +3077,55 @@ def _fast_mirror_fingerprint(
         ):
             continue
         if cand.status is not StoreStatus.READY:
-            return "", None
+            incomplete = True
+            continue
         ad_obj = adapters.get(cand.adapter_id)
         admit = ad_obj.member_filter(cand.path) if ad_obj is not None else None
-        sig = _fast_store_sig(cand.path, cand.kind, admit=admit)
+        want_members = (
+            collect_members and ad_obj is not None
+            and cand.kind != "sqlite" and ad_obj.supports_member_mode(cand)
+        )
+        if want_members:
+            sig, mstats = _fast_dir_sig_and_members(
+                cand.path, admit=admit, patterns=ad_obj.freeze_patterns
+            )
+            if mstats is not None:
+                member_stats[cand.store_id] = mstats
+        else:
+            sig = _fast_store_sig(cand.path, cand.kind, admit=admit)
         if sig is None:
-            return "", None
+            incomplete = True
+            continue
+        sig_by_store[cand.store_id] = sig
         store_sigs.append({
             "adapter_id": cand.adapter_id,
             "path": cand.path,
             "kind": cand.kind,
             "sig": sig,
         })
+    if incomplete:
+        return "", None, ctx
     store_sigs.sort(key=lambda s: (s["adapter_id"], s["path"]))
     cfg = _rules_blob(config, path_filter, rules, zone_name, machine, sources, policy, detail)
     cfg_blob = json.dumps({**cfg, "stores": store_sigs}, sort_keys=True).encode("utf-8")
-    return hashlib.sha256(cfg_blob).hexdigest(), store_sigs
+    return hashlib.sha256(cfg_blob).hexdigest(), store_sigs, ctx
+
+
+def _fast_mirror_fingerprint(
+    config: AitopsyConfig,
+    roots: Sequence[Path] | None,
+    rules: HideRules,
+    zone_name: str,
+    machine: str,
+    sources: Sequence[str],
+    policy: IsolationPolicy,
+    detail: str,
+) -> tuple[str, list[dict[str, Any]] | None]:
+    """Compute a deterministic config + store-stat fingerprint for incremental fast-path."""
+    fp, sigs, _ctx = _scan_mirror_state(
+        config, roots, rules, zone_name, machine, sources, policy, detail
+    )
+    return fp, sigs
 
 
 def _rules_blob(
@@ -3143,8 +3427,6 @@ def _export(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
             detail: str = "prose", *, explain: bool = False,
             force: bool = False, time_zone_arg: str | None = None,
             cache_dir: Path | None = None, require_warm: bool = False) -> dict[str, Any]:
-    import sqlite3
-
     from aitopsy.telemetry_incremental import SeedMismatchError
 
     git_identity.cache_clear()  # a checkout may have moved since an earlier run here
@@ -3165,9 +3447,11 @@ def _export(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
         return _skipped("cold", out_dir, machine)
     try:
         fast_fp = ""
+        scan_ctx: _ScanContext | None = None
         if sig_ok:
-            fast_fp, _ = _fast_mirror_fingerprint(
-                config, roots, rules, zone_name, machine, sources, policy, detail
+            fast_fp, _, scan_ctx = _scan_mirror_state(
+                config, roots, rules, zone_name, machine, sources, policy, detail,
+                collect_members=cache is not None,
             )
             if not explain and not force:
                 fast_hit = _try_fast_mirror_hit(
@@ -3181,27 +3465,44 @@ def _export(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
             return _export_run(
                 config, out_dir, roots, rules, zone, zone_name, machine, sources, policy,
                 detail, explain=explain, time_zone_arg=time_zone_arg, sig_ok=sig_ok,
-                fast_fp=fast_fp, run_cache=None, rules_fp=rules_fp,
+                fast_fp=fast_fp, run_cache=None, rules_fp=rules_fp, scan_ctx=scan_ctx,
             )
         prior: tuple[Any, ...] = ({}, set(), {})
+        prior_warm = False
         if warm and not force and _prior_lanes_intact(
                 cache, out_dir, machine, detail=detail, zone_name=zone_name):
             try:
                 prior = (cache.load_stores(), cache.batch_keys(), cache.load_outputs())
+                prior_warm = bool(prior[0])
             except (sqlite3.Error, ValueError, KeyError, TypeError, struct.error):
                 prior = ({}, set(), {})
-        if require_warm and not prior[0]:
+                prior_warm = False
+        elif (not warm and not force and not require_warm
+              and cache.has_warm_sources(rules_fp)):
+            try:
+                outputs = (
+                    cache.load_outputs()
+                    if _prior_lanes_intact(
+                        cache, out_dir, machine, detail=detail, zone_name=zone_name
+                    )
+                    else {}
+                )
+                prior = (cache.load_stores(), cache.batch_keys(), outputs)
+            except (sqlite3.Error, ValueError, KeyError, TypeError, struct.error):
+                prior = ({}, set(), {})
+        if require_warm and not prior_warm:
             return _skipped("cold", out_dir, machine)  # the mirror moved: no full run here
         cache.invalidate()  # until this run completes, the mirror may disagree with it
         with contextlib.suppress(OSError):  # the signature now lives in the cache
             (out_dir / f".transcripts-sig.{machine}.json").unlink(missing_ok=True)
         for attempt in range(2):
-            run_cache = _RunCache(cache, *prior, time.time_ns())
+            run_cache = _RunCache(cache, *prior, time.time_ns(), warm=prior_warm)
             try:
                 return _export_run(
                     config, out_dir, roots, rules, zone, zone_name, machine, sources, policy,
                     detail, explain=explain, time_zone_arg=time_zone_arg, sig_ok=sig_ok,
                     fast_fp=fast_fp, run_cache=run_cache, rules_fp=rules_fp,
+                    scan_ctx=scan_ctx if attempt == 0 else None,
                 )
             except _CacheStale:
                 # A source moved while it was being read: the mirror is untouched. Try
@@ -3219,7 +3520,7 @@ def _export(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
             config, out_dir, roots, rules, zone, zone_name, machine, sources, policy,
             detail, explain=explain, time_zone_arg=time_zone_arg, sig_ok=sig_ok,
             fast_fp=fast_fp, run_cache=_RunCache(cache, {}, set(), {}, time.time_ns()),
-            rules_fp=rules_fp,
+            rules_fp=rules_fp, scan_ctx=None,
         )
     finally:
         if cache is not None:
@@ -3228,8 +3529,6 @@ def _export(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | None,
 
 def _open_cache(path: Path) -> TranscriptCache | None:
     """The transcripts cache at ``path``; an unreadable one is replaced by a new one."""
-    import sqlite3
-
     for _ in range(2):
         try:
             cache = TranscriptCache(path)
@@ -3268,7 +3567,8 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                 rules: HideRules, zone: tzinfo, zone_name: str, machine: str,
                 sources: Sequence[str], policy: IsolationPolicy, detail: str, *,
                 explain: bool, time_zone_arg: str | None, sig_ok: bool, fast_fp: str,
-                run_cache: _RunCache | None, rules_fp: str) -> dict[str, Any]:
+                run_cache: _RunCache | None, rules_fp: str,
+                scan_ctx: _ScanContext | None = None) -> dict[str, Any]:
     from concurrent.futures import ProcessPoolExecutor
 
     from aitopsy import transcripts_parallel as tpar
@@ -3287,7 +3587,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                     hidden_hosts, hidden_secrets, disabled_rules)
     open_root, hidden_root = out_dir / OPEN / machine, out_dir / HIDDEN / machine
     seeded = {
-        lane: run_cache is not None and bool(run_cache.prior)
+        lane: run_cache is not None and bool(run_cache.outputs)
         and bool(run_cache.cache.meta().get(f"gen_{lane}"))
         for lane in (OPEN, HIDDEN)
     }
@@ -3304,6 +3604,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
         convs, links, wrapper_links, copy_links = _collect(
             config, roots, sources, scratch, summary, policy.isolated,
             detail=detail, workers=eff_workers, ws_seen=placed_state, run_cache=run_cache,
+            scan_ctx=scan_ctx,
         )
         private_src_set = frozenset(s.lower() for s in rules.sources)
         for item in convs:
@@ -3417,6 +3718,14 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                             needed.add(item.batch_key)
             if needed:
                 assert run_cache.materialize is not None
+                run_cache.materialize(needed)
+        elif run_cache is not None and run_cache.materialize is not None:
+            needed = {
+                it.batch_key for grp in ordered_groups for g_i in grp
+                if (it := convs_opt[g_i]) is not None
+                and it.conv is None and it.spill_path is None and it.batch_key
+            }
+            if needed:
                 run_cache.materialize(needed)
 
         can_p3_parallel = (
@@ -3544,10 +3853,10 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                 open_root, md_digests[OPEN], changed=True, keep_telemetry=True,
                 trusted=reused[OPEN],
             )
-            if (
-                removed_open > 0
-                or changed_open > 0
-                or not frozen_open_db_is_safe_from_digests(
+            open_safe = (
+                removed_open == 0
+                and changed_open == 0
+                and frozen_open_db_is_safe_from_digests(
                     open_root,
                     machine=machine,
                     detail=detail,
@@ -3555,9 +3864,11 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                     md_digests=md_digests[OPEN],
                     item_digests=writers[OPEN].digest_pairs(),
                 )
-            ):
+            )
+            if not open_safe:
                 invalidate_lane_telemetry(open_root)
         else:
+            open_safe = False
             if not open_current:
                 invalidate_lane_telemetry(open_root)
             removed_open, _ = _prune_digests(
@@ -3652,7 +3963,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
         result["codex_gap_candidates"] = summary.codex_gap_candidates
     if run_cache is not None:
         result["incremental"] = {
-            "warm": bool(run_cache.prior),
+            "warm": run_cache.warm,
             "stores_reused": run_cache.stores_reused,
             "members_read": run_cache.members_read,
             "batches_reused": sum(1 for v in run_cache.batches.values() if v is None),
@@ -3708,9 +4019,28 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                 },
                 stores=run_cache.stores,
                 batches=run_cache.batches,
-                outputs=_cache_outputs(sink),
+                outputs=_cache_outputs(sink), result=result,
             )
-        run_cache.cache.record_export_status(result, run_cache.stores)
+        elif (sig_ok and discarded and not run_cache.batch_failed
+              and rules_fp and run_cache.stores):
+            settled_stores = [
+                st for st in run_cache.stores if st.store_id not in run_cache.unsettled_stores
+            ]
+            if settled_stores:
+                run_cache.cache.save_sources(
+                    sources_fp=rules_fp, result=result,
+                    stores=settled_stores,
+                    batches=run_cache.batches,
+                    preserve_outputs=(
+                        frozen and open_safe and bool(run_cache.outputs)
+                        and written_hidden == 0 and removed_hidden == 0
+                        and staged_hidden is None
+                    ),
+                )
+            else:
+                run_cache.cache.record_export_status(result, run_cache.stores)
+        else:
+            run_cache.cache.record_export_status(result, run_cache.stores)
     elif sig_payload is not None:
         tmp_sig = out_dir / f".transcripts-sig.{machine}.json.part"
         with contextlib.suppress(OSError):

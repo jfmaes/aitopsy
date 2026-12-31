@@ -75,6 +75,11 @@ def metadata_workspaces(source: Mapping[str, Any]) -> Iterator[str]:
             yield value  # retain native cwd spellings such as UNC and home-relative paths
         elif path := local_workspace_path(value):
             yield path
+    aliases = source.get("workspace_aliases")
+    if isinstance(aliases, (tuple, list)):
+        for alias in aliases:
+            if path := local_workspace_path(alias):
+                yield path
 
 
 def trusted_workspaces(conv: _Conv) -> Iterator[str]:

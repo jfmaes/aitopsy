@@ -20,13 +20,12 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from aitopsy.domain.evidence import NON_SUCCESS, TOOL_STATUS_KEY, is_non_success
 from aitopsy.evidence.compaction import status_fields
 
-TOOL_STATUS_KEY = "tool_status"
 TOOL_STATUS_CATEGORIES = (
     "succeeded", "completed", "failed", "cancelled", "timeout", "incomplete", "other",
 )
-NON_SUCCESS = frozenset({"failed", "cancelled", "timeout"})
 _LABELS = {
     "succeeded": ("success", "succeeded", "successful", "ok", "passed", "pass"),
     "completed": ("done", "completed", "complete", "finished"),
@@ -60,14 +59,6 @@ def typed_status(*sources: Mapping[str, Any] | None) -> dict[str, Any]:
             out[TOOL_STATUS_KEY] = cat
             break
     return out
-
-
-def is_non_success(status: Mapping[str, Any]) -> bool:
-    """An explicit failure: ``is_error``, a non-zero exit or a failed/stopped category."""
-    code = status.get("exit_code")
-    return (status.get("is_error") is True
-            or (isinstance(code, int) and not isinstance(code, bool) and code != 0)
-            or status.get(TOOL_STATUS_KEY) in NON_SUCCESS)
 
 
 __all__ = [

@@ -31,6 +31,7 @@ content blocks.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -55,6 +56,7 @@ from aitopsy.sources._util import (
 V2_MESSAGES = "orchestration_v2_projection_messages"
 V2_THREADS = "orchestration_v2_projection_threads"
 V2_SESSIONS = "orchestration_v2_projection_provider_sessions"
+V2_RUNS = "orchestration_v2_projection_runs"
 V2_SUBAGENTS = "orchestration_v2_projection_subagents"
 V2_BINDINGS = "orchestration_v2_projection_provider_session_bindings"
 V2_PROVIDER_THREADS = "orchestration_v2_projection_provider_threads"
@@ -156,26 +158,34 @@ class T3CodeAdapter(BaseAdapter):
         return titles
 
     @staticmethod
-    def _workspaces(conn: sqlite3.Connection, tables: set[str]) -> dict[str, str]:
-        """Prefer worktrees and project roots, then a root recorded on the thread itself."""
-        roots: dict[str, str] = {}
-        if PROJECTS in tables and "workspace_root" in column_names(conn, PROJECTS):
-            roots = {str(r[0]): str(r[1]) for r in conn.execute(
-                f"SELECT project_id, workspace_root FROM {PROJECTS}") if r[1]}
-        out: dict[str, str] = {}
+    def _workspaces(
+        conn: sqlite3.Connection, tables: set[str]
+    ) -> dict[str, tuple[str, ...]]:
+        """The first validated path identifies the project. Every path affects isolation."""
+        aliases = ("workspace_root", "cwd", "workspace_path", "project_root", "workspace")
+        roots: dict[str, list[str]] = {}
+        if PROJECTS in tables:
+            cols = set(column_names(conn, PROJECTS))
+            selected = [c for c in aliases if c in cols]
+            if selected and "project_id" in cols:
+                sql = f"SELECT project_id, {', '.join(selected)} FROM {PROJECTS}"
+                for row in conn.execute(sql):
+                    roots.setdefault(str(row[0]), []).extend(
+                        path for value in row[1:] if (path := local_workspace_path(value))
+                    )
+        paths: dict[str, dict[str, None]] = {}
         for table in (V2_THREADS, V1_THREADS):
             if table not in tables:
                 continue
             cols = set(column_names(conn, table))
-            tree = "worktree_path" if "worktree_path" in cols else "NULL"
-            proj = "project_id" if "project_id" in cols else "NULL"
-            root = "workspace_root" if "workspace_root" in cols else "NULL"
-            sql = f"SELECT thread_id, {tree}, {proj}, {root} FROM {table}"
-            for tid, path, pid, workspace in conn.execute(sql):
-                found = path or roots.get(str(pid or "")) or local_workspace_path(workspace)
-                if found:
-                    out.setdefault(str(tid), str(found))
-        return out
+            fields = ("worktree_path", "project_id", *aliases)
+            selected = ", ".join(c if c in cols else "NULL" for c in fields)
+            for row in conn.execute(f"SELECT thread_id, {selected} FROM {table}"):
+                ordered = paths.setdefault(str(row[0]), {})
+                for value in (row[1], *roots.get(str(row[2]), ()), *row[3:]):
+                    if path := local_workspace_path(value):
+                        ordered[path] = None
+        return {tid: tuple(ordered) for tid, ordered in paths.items() if ordered}
 
     def list_chats(self, snapshot: Snapshot) -> tuple[list[NativeChatRef], list[str]]:
         conn = self.connect(snapshot)
@@ -196,7 +206,8 @@ class T3CodeAdapter(BaseAdapter):
         finally:
             conn.close()
         refs = [
-            self.ref(snapshot, tid, f"thread/{tid}", title=title, project_hint=workspaces.get(tid))
+            self.ref(snapshot, tid, f"thread/{tid}", title=title,
+                     project_hint=workspaces[tid][0] if tid in workspaces else None)
             for tid, title in sorted(threads.items())
         ]
         return refs, []
@@ -205,44 +216,138 @@ class T3CodeAdapter(BaseAdapter):
     def _thread_models(
         conn: sqlite3.Connection, tables: set[str], thread_id: str
     ) -> tuple[str | None, dict[str, str]]:
-        """Return ``(thread_model, run_id_to_model)`` observed across T3 projection tables."""
-        run_models: dict[str, str] = {}
-        thread_model: str | None = None
-        runs_tbl = "orchestration_v2_projection_runs"
-        if runs_tbl in tables:
-            rcols = set(column_names(conn, runs_tbl))
-            if "thread_id" in rcols and "run_id" in rcols:
-                mcols = [c for c in ("executed_model", "model", "model_id") if c in rcols]
-                if mcols:
-                    sel = ", ".join(mcols)
-                    for r in conn.execute(
-                        f"SELECT run_id, {sel} FROM {runs_tbl} WHERE thread_id = ?",
-                        (thread_id,),
-                    ):
-                        val = next(
-                            (str(r[i + 1]).strip() for i in range(len(mcols)) if r[i + 1]),
-                            None,
-                        )
-                        if val:
-                            run_models[str(r[0])] = val[:120]
-                            thread_model = val[:120]
-        for tbl in (V2_SESSIONS, V1_SESSIONS, V2_THREADS, V1_THREADS):
-            if tbl not in tables:
+        return T3CodeAdapter._all_thread_models(conn, tables, thread_id).get(
+            thread_id, (None, {})
+        )
+
+    @staticmethod
+    def _all_thread_models(
+        conn: sqlite3.Connection, tables: set[str], thread_id: str | None = None,
+    ) -> dict[str, tuple[str | None, dict[str, str]]]:
+        """Resolve runs first, then fall back to the first session or thread model."""
+        thread_models: dict[str, str] = {}
+        run_models: dict[str, dict[str, str]] = {}
+        where = " WHERE thread_id = ?" if thread_id is not None else ""
+        params = (thread_id,) if thread_id is not None else ()
+        for table in (V2_RUNS, V2_SESSIONS, V1_SESSIONS, V2_THREADS, V1_THREADS):
+            if table not in tables:
                 continue
-            cols = set(column_names(conn, tbl))
-            if "thread_id" not in cols:
+            cols = set(column_names(conn, table))
+            is_run = table == V2_RUNS
+            if "thread_id" not in cols or (is_run and "run_id" not in cols):
                 continue
-            mcols = [c for c in ("executed_model", "model", "model_id") if c in cols]
-            if not mcols:
+            models = [c for c in ("executed_model", "model", "model_id") if c in cols]
+            if not models:
                 continue
-            sel = ", ".join(mcols)
-            for r in conn.execute(
-                f"SELECT {sel} FROM {tbl} WHERE thread_id = ?", (thread_id,)
-            ):
-                val = next((str(v).strip() for v in r if v), None)
-                if val:
-                    thread_model = thread_model or val[:120]
-        return thread_model, run_models
+            run = "run_id" if is_run else "NULL"
+            sql = f"SELECT thread_id, {run}, {', '.join(models)} FROM {table}{where}"
+            for row in conn.execute(sql, params):
+                value = next((str(v).strip()[:120] for v in row[2:] if v), None)
+                if value:
+                    tid = str(row[0])
+                    if is_run:
+                        run_models.setdefault(tid, {})[str(row[1])] = value
+                        thread_models[tid] = value
+                    else:
+                        thread_models.setdefault(tid, value)
+        return {tid: (model, run_models.get(tid, {})) for tid, model in thread_models.items()}
+
+    @staticmethod
+    def _hash_value(h: Any, val: Any) -> None:
+        if val is None:
+            h.update(b"N")
+        elif isinstance(val, int):
+            b = str(val).encode("ascii")
+            h.update(b"I" + str(len(b)).encode("ascii") + b":" + b)
+        elif isinstance(val, float):
+            b = repr(val).encode("ascii")
+            h.update(b"F" + str(len(b)).encode("ascii") + b":" + b)
+        elif isinstance(val, bytes):
+            h.update(b"B" + str(len(val)).encode("ascii") + b":" + val)
+        else:
+            b = str(val).encode("utf-8", errors="surrogatepass")
+            h.update(b"S" + str(len(b)).encode("ascii") + b":" + b)
+
+    def sqlite_chat_fingerprints(self, snapshot: Snapshot) -> dict[str, str] | None:
+        """Exact per-thread content digest computed in one SQL pass without JSON parsing."""
+        key = (snapshot.snapshot_id, snapshot.path)
+        cache = getattr(self, "_snap_cache", None)
+        if cache is not None and cache[0] == key:
+            conn, tables, workspaces, all_models = cache[1], cache[2], cache[3], cache[4]
+            own_conn = False
+        else:
+            conn = self.connect(snapshot)
+            own_conn = True
+            try:
+                tables = set(table_names(conn))
+                workspaces = self._workspaces(conn, tables)
+                all_models = self._all_thread_models(conn, tables)
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+                raise
+        try:
+            titles = self._titles(conn, tables)
+            used = (
+                (items.TURN_ITEMS, "thread_id", b"T"),
+                (items.ITEM_POSITIONS, "thread_id", b"P"),
+                (V2_MESSAGES, "thread_id", b"M"),
+                (items.V2_EVENTS, "thread_id", b"E"),
+                (V1_MESSAGES, "thread_id", b"1"),
+                (EVENTS, "stream_id", b"0"),
+            )
+            schema_h = hashlib.blake2b(digest_size=16)
+            active_tables: list[tuple[str, str, bytes, list[str]]] = []
+            for tbl, key_col, tag in used:
+                if tbl not in tables:
+                    continue
+                cols = column_names(conn, tbl)
+                if key_col not in cols or not items.has_rowid(conn, tbl):
+                    return None
+                self._hash_value(schema_h, tbl)
+                for col in cols:
+                    self._hash_value(schema_h, col)
+                active_tables.append((tbl, key_col, tag, cols))
+            schema_seed = schema_h.digest()
+            hashers: dict[str, Any] = {}
+
+            def _h_for(tid: str) -> Any:
+                h = hashers.get(tid)
+                if h is None:
+                    h = hashlib.blake2b(digest_size=16)
+                    h.update(schema_seed)
+                    self._hash_value(h, titles.get(tid))
+                    paths = workspaces.get(tid, ())
+                    self._hash_value(h, len(paths))
+                    for path in paths:
+                        self._hash_value(h, path)
+                    tmdl, rmdls = all_models.get(tid, (None, {}))
+                    self._hash_value(h, tmdl)
+                    for rid, mdl in sorted(rmdls.items()):
+                        self._hash_value(h, rid)
+                        self._hash_value(h, mdl)
+                    hashers[tid] = h
+                return h
+
+            for tid in titles:
+                _h_for(tid)
+            for tbl, key_col, tag, cols in active_tables:
+                idx = cols.index(key_col)
+                col_sql = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+                sql = f'SELECT rowid, {col_sql} FROM "{tbl}" ORDER BY rowid'
+                cur = conn.execute(sql)
+                for row in cur:
+                    raw_tid = row[idx + 1]
+                    if raw_tid is None:
+                        continue
+                    h = _h_for(str(raw_tid))
+                    h.update(tag)
+                    for val in row:
+                        self._hash_value(h, val)
+            return {tid: h.hexdigest() for tid, h in hashers.items()}
+        finally:
+            if own_conn:
+                conn.close()
 
     # -- opt-in snapshot session cache (zero leaked fds for standalone read_chat callers) --
     def open_snapshot_cache(self, snapshot: Snapshot) -> None:
@@ -255,11 +360,12 @@ class T3CodeAdapter(BaseAdapter):
         try:
             tables = set(table_names(conn))
             workspaces = self._workspaces(conn, tables)
+            all_models = self._all_thread_models(conn, tables)
         except BaseException:
             with contextlib.suppress(sqlite3.Error):
                 conn.close()
             raise
-        self._snap_cache = (key, conn, tables, workspaces)
+        self._snap_cache = (key, conn, tables, workspaces, all_models)
 
     def close_snapshot_cache(self) -> None:
         cache = getattr(self, "_snap_cache", None)
@@ -272,8 +378,9 @@ class T3CodeAdapter(BaseAdapter):
     def read_chat(self, snapshot: Snapshot, ref: NativeChatRef) -> Iterator[dict[str, Any]]:
         key = (snapshot.snapshot_id, snapshot.path)
         cache = getattr(self, "_snap_cache", None)
+        all_models: dict[str, tuple[str | None, dict[str, str]]] | None = None
         if cache is not None and cache[0] == key:
-            conn, tables, workspaces = cache[1], cache[2], cache[3]
+            conn, tables, workspaces, all_models = cache[1], cache[2], cache[3], cache[4]
             own_conn = False
         else:
             conn = self.connect(snapshot)
@@ -286,8 +393,11 @@ class T3CodeAdapter(BaseAdapter):
                     conn.close()
                 raise
         try:
-            cwd = workspaces.get(ref.native_id)
-            thread_mdl, run_mdls = self._thread_models(conn, tables, ref.native_id)
+            paths = workspaces.get(ref.native_id, ())
+            if all_models is not None:
+                thread_mdl, run_mdls = all_models.get(ref.native_id, (None, {}))
+            else:
+                thread_mdl, run_mdls = self._thread_models(conn, tables, ref.native_id)
             rows: list[dict[str, Any]] = []
             if items.TURN_ITEMS in tables:
                 rows = items.turn_item_rows(conn, tables, ref.native_id)
@@ -306,8 +416,10 @@ class T3CodeAdapter(BaseAdapter):
             text = row["text"]
             role = row["role"]
             meta = {"harness": "t3_code", **row["meta"]}
-            if cwd:
-                meta["cwd"] = cwd
+            if paths:
+                meta["cwd"] = paths[0]
+                if seq == 0 and len(paths) > 1:
+                    meta["workspace_aliases"] = paths[1:]
             if "model" not in meta:
                 rid = str(meta.get("run_id") or "")
                 resolved_mdl = run_mdls.get(rid) or thread_mdl
@@ -344,8 +456,9 @@ class T3CodeAdapter(BaseAdapter):
     @staticmethod
     def _v2_rows(conn: sqlite3.Connection, thread_id: str) -> list[dict[str, Any]]:
         out = []
+        tie = "rowid" if items.has_rowid(conn, V2_MESSAGES) else "message_id"
         for r in conn.execute(
-            f"SELECT * FROM {V2_MESSAGES} WHERE thread_id = ? ORDER BY created_at, rowid",
+            f"SELECT * FROM {V2_MESSAGES} WHERE thread_id = ? ORDER BY created_at, {tie}",
             (thread_id,),
         ):
             raw = {k: r[k] for k in r.keys()}  # noqa: SIM118
@@ -381,8 +494,9 @@ class T3CodeAdapter(BaseAdapter):
     @staticmethod
     def _v1_rows(conn: sqlite3.Connection, thread_id: str) -> list[dict[str, Any]]:
         out = []
+        tie = "rowid" if items.has_rowid(conn, V1_MESSAGES) else "message_id"
         for r in conn.execute(
-            f"SELECT * FROM {V1_MESSAGES} WHERE thread_id = ? ORDER BY created_at, rowid",
+            f"SELECT * FROM {V1_MESSAGES} WHERE thread_id = ? ORDER BY created_at, {tie}",
             (thread_id,),
         ):
             raw = {k: r[k] for k in r.keys()}  # noqa: SIM118
@@ -484,7 +598,9 @@ class T3CodeAdapter(BaseAdapter):
                                   (EVENTS, "stream_id")):
                 if table not in tables:
                     continue
-                order = "sequence" if table != items.TURN_ITEMS else "rowid"
+                order = "sequence"
+                if table == items.TURN_ITEMS:
+                    order = "rowid" if items.has_rowid(conn, table) else "turn_item_id"
                 sql = (
                     f"SELECT {stream}, {order}, payload_json FROM {table} "
                     "WHERE instr(CAST(payload_json AS TEXT), 'childThreadId') > 0 "

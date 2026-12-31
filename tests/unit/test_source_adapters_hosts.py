@@ -16,6 +16,8 @@ from aitopsy.sources.claude_code import ClaudeCodeAdapter
 from aitopsy.sources.codex import CodexAdapter
 from aitopsy.sources.opencode import OpenCodeAdapter
 from aitopsy.sources.t3_code import T3CodeAdapter
+from aitopsy.telemetry import query_telemetry_events
+from aitopsy.telemetry_audit import audit_mirror
 from aitopsy.transcripts import export_transcripts
 
 
@@ -109,9 +111,9 @@ T3_DDL = [
 ]
 
 
-def _item(iid: str, tid: str, ordinal: int, payload: dict) -> tuple:
+def _item(iid: str, tid: str, ordinal: int, payload: dict, *, status: str = "completed") -> tuple:
     return (iid, tid, "r1", "n1", "pt-native", "turn-1", None, ordinal, payload["type"],
-            "completed", "2026-01-01", _j(payload))
+            status, "2026-01-01", _j(payload))
 
 
 def test_t3_thread_workspace_fallback_is_trusted_but_message_paths_are_not(tmp_path: Path) -> None:
@@ -181,6 +183,51 @@ def test_t3_turn_items_events_and_typed_links(tmp_path: Path) -> None:
     kinds = {(e["src_native_id"], e["dst_native_id"], e["kind"]) for e in adapter.links(snap)}
     assert {("th", "prov-sess", "wrapper"), ("th", "native-uuid", "wrapper"),
             ("kid", "th", "derived_from")} <= kinds
+
+
+@pytest.mark.parametrize("detail", ["prose", "full"])
+@pytest.mark.parametrize("layout", ["items", "events"])
+def test_t3_silent_failures_survive_export(tmp_path: Path, detail: str, layout: str) -> None:
+    home, mirror = tmp_path / "home", tmp_path / "mirror"
+    payloads = [
+        dict(type="user_message", text="Run the checks."),
+        dict(type="command_execution", command="check", status="completed", exitCode=23),
+        dict(type="command_execution", command="check", status="completed", exitCode=0),
+        dict(type="dynamic_tool", toolName="probe", status="failed", output=""),
+        dict(type="dynamic_tool", toolName="fetch", status="timed_out", output=[]),
+        dict(type="dynamic_tool", toolName="review", status="cancelled", output={}),
+        dict(type="dynamic_tool", toolName="wait", status="running"),
+        dict(type="dynamic_tool", toolName="private", status="failed", hidden=True),
+        dict(type="command_execution", command="pending", exitCode=True),
+        dict(type="assistant_message", text="Checked.", model="codex"),
+    ]
+    rows = {
+        "orchestration_v2_projection_threads": [("th", "p1", "Build")],
+        "projection_projects": [("p1", str(tmp_path))],
+    }
+    if layout == "items":
+        # The projection can store the status separately from the JSON payload.
+        items = []
+        for i, payload in enumerate(payloads):
+            status = payload.pop("status", "completed")
+            items.append(_item(f"i{i}", "th", i, payload, status=status))
+        rows["orchestration_v2_projection_turn_items"] = items
+    else:
+        rows["orchestration_v2_events"] = [
+            (i, f"e{i}", "th", "item.updated", "t", _j(payload))
+            for i, payload in enumerate(payloads)
+        ]
+    _db(home / ".t3" / "userdata" / "statev2.sqlite", T3_DDL, rows)
+    result = export_transcripts(config_from_mapping({}), mirror, roots=[home],
+                                sources=("t3_code",), machine="test-host", detail=detail)
+    assert result["complete"] and result["conversations"]["open"] == 1
+    events = query_telemetry_events(mirror / "open", event_role="tool_result")["events"]
+    assert sorted((e["tool_name"], e["tool_status"], e.get("exit_code")) for e in events) == [
+        ("fetch", "timeout", None), ("probe", "failed", None),
+        ("review", "cancelled", None), ("shell", "completed", 23),
+    ]
+    assert all(e["text"] == "" for e in events if e["tool_name"] != "shell")
+    assert audit_mirror(mirror / "open")["summary"]["tool_errors"] == 4
 
 
 @pytest.mark.parametrize("other", ["empty", "partial", "malformed", "oversized"])

@@ -491,15 +491,18 @@ def _validate_max_trust(caps: dict[str, Any]) -> None:
             )
 
 
-def load_config(path: str | Path | None) -> AitopsyConfig:
+def load_config(
+    path: str | Path | None, *, activate_source_plugins: bool = True
+) -> AitopsyConfig:
     """Load ``path``; a missing (or ``None``) path returns safe defaults.
 
-    Loading also activates the config's ``[sources.max_trust]`` plugin allow-list
+    By default, loading activates the config's ``[sources.max_trust]`` plugin allow-list
     (defaults: no third-party source plugin is ever imported).
     """
     if path is None or not Path(path).exists():
         cfg = AitopsyConfig()
-        _activate_plugin_policy(cfg)
+        if activate_source_plugins:
+            _activate_plugin_policy(cfg)
         return cfg
     cfg_path = Path(path)
     if not cfg_path.is_file():
@@ -514,7 +517,8 @@ def load_config(path: str | Path | None) -> AitopsyConfig:
     except OSError as exc:
         raise ConfigError(f"cannot read config {cfg_path}: {exc}") from exc
     cfg = config_from_mapping(data, source_path=str(cfg_path))
-    _activate_plugin_policy(cfg)
+    if activate_source_plugins:
+        _activate_plugin_policy(cfg)
     return cfg
 
 

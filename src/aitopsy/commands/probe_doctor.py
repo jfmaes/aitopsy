@@ -7,15 +7,19 @@ import importlib.util
 import json
 import os
 import platform
+import shlex
 import shutil
 import sqlite3
 import stat
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from aitopsy import __version__
 from aitopsy.board.connection import connect, pragmas, utc_now_iso
@@ -149,7 +153,7 @@ def run_probe(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
     by_status: dict[str, int] = {}
     for c in candidates:
         by_status[c["status"]] = by_status.get(c["status"], 0) + 1
-    return {
+    out = {
         "roots": jsonable(roots),
         "stores": report,
         "summary": {"stores": len(candidates), "by_status": by_status, "recorded": recorded},
@@ -159,6 +163,12 @@ def run_probe(args: argparse.Namespace, ctx: CommandContext) -> dict[str, Any]:
         "sinks": _sinks(),
         "web_exports": ["chatgpt", "claude", "grok", "gemini", "perplexity"],
     }
+    if ctx.config.sync.backend == "aitopsy_server":
+        if bool(getattr(args, "offline", False)):
+            out["sync_auth"] = {"skipped": True, "reason": "--offline"}
+        else:
+            out["sync_auth"] = {"skipped": False, "lanes": probe_sync_auth(ctx.config.sync)}
+    return out
 
 
 # -- read-only blackboard schema status ----------------------------------------------
@@ -480,6 +490,275 @@ def _sink_checks(ctx: CommandContext) -> list[dict[str, Any]]:
     return [_check("sinks.reachable", "pass", f"{count} sink(s) resolved")]
 
 
+class _ProbeRedirect(Exception):
+    """Raised without following HTTP redirects during sync auth probing."""
+
+    def __init__(self, code: int, location: str) -> None:
+        super().__init__(f"HTTP {code}")
+        self.code = code
+        self.location = location
+
+
+class _NoRedirectProbeHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Any:
+        location = str(headers.get("Location") or newurl or "") if headers is not None else newurl
+        raise _ProbeRedirect(code, location)
+
+
+def _sync_probe_origin(raw_url: str) -> tuple[str, str, str] | None:
+    """Validate an exact http(s) origin URL; return ``(clean_url, origin, host)``."""
+    clean = raw_url.strip().rstrip("/")
+    parsed = urlsplit(clean)
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    host = parsed.hostname
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_part = f":{parsed.port}" if parsed.port is not None else ""
+    origin = f"{parsed.scheme.lower()}://{host_fmt}{port_part}"
+    return clean, origin, host.lower()
+
+
+def _is_cf_access_redirect(location: str) -> bool:
+    if not location:
+        return False
+    parsed = urlsplit(location)
+    host = (parsed.hostname or "").lower()
+    if host == "cloudflareaccess.com" or host.endswith(".cloudflareaccess.com"):
+        return True
+    return "/cdn-cgi/access/" in (parsed.path or "").lower()
+
+
+def _redirect_probe_result(
+    lane: str, origin: str, code: int, location: str, env_name: str, field_name: str, ep_field: str
+) -> dict[str, Any]:
+    if _is_cf_access_redirect(location):
+        return {
+            "lane": lane,
+            "endpoint": origin,
+            "status": "fail",
+            "kind": "cf_access_redirect",
+            "http_status": code,
+            "message": (
+                f"SYNC AUTH: {lane} endpoint ({origin}) redirected to "
+                f"Cloudflare Access login (HTTP {code})."
+            ),
+            "remediation": (
+                f"Reauthenticate your Cloudflare Access session "
+                f"(e.g. `cloudflared access login {origin}`) and verify {env_name} "
+                f"([sync].{field_name}), then re-run `aitopsy doctor`."
+            ),
+        }
+    return {
+        "lane": lane,
+        "endpoint": origin,
+        "status": "warn",
+        "kind": "redirect",
+        "http_status": code,
+        "message": (
+            f"SYNC AUTH: {lane} endpoint ({origin}) returned HTTP {code} "
+            "redirect (not followed)."
+        ),
+        "remediation": (
+            f"Point [sync].{ep_field} directly at aitopsy server without redirects, "
+            "then re-run `aitopsy doctor`."
+        ),
+    }
+
+
+def _probe_single_sync_lane(
+    lane: str, raw_ep: str, env_name: str, token: str, *, timeout_s: float
+) -> dict[str, Any]:
+    """Read-only HTTP auth probe against ``GET /v1/machines`` (no redirects, no body read)."""
+    target = _sync_probe_origin(raw_ep)
+    field_name = "private_token_env" if lane == "private" else "token_env"
+    ep_field = "private_endpoint" if lane == "private" else "endpoint"
+    if target is None:
+        return {
+            "lane": lane,
+            "endpoint": None,
+            "status": "fail",
+            "kind": "invalid_endpoint",
+            "http_status": None,
+            "message": f"SYNC AUTH: {lane} [sync].{ep_field} is not a valid http(s) origin URL.",
+            "remediation": f"Fix [sync].{ep_field} in config.toml, then re-run `aitopsy doctor`.",
+        }
+    clean_url, origin, host = target
+    handlers: list[Any] = [_NoRedirectProbeHandler()]
+    if lane == "private" or host in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(
+        f"{clean_url}/v1/machines",
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "aitopsy-doctor/1",
+        },
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            code = int(getattr(resp, "status", resp.getcode()))
+        if 200 <= code < 300:
+            return {
+                "lane": lane,
+                "endpoint": origin,
+                "status": "pass",
+                "kind": "ok",
+                "http_status": code,
+                "message": f"{lane} sync auth ok ({origin})",
+                "remediation": None,
+            }
+        return {
+            "lane": lane,
+            "endpoint": origin,
+            "status": "warn",
+            "kind": "http_error",
+            "http_status": code,
+            "message": f"SYNC AUTH: {lane} probe to {origin} returned HTTP {code}.",
+            "remediation": f"Check aitopsy server health at {origin}, then re-run `aitopsy doctor`.",
+        }
+    except _ProbeRedirect as redir:
+        return _redirect_probe_result(
+            lane, origin, redir.code, redir.location, env_name, field_name, ep_field
+        )
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        with closing(exc):
+            if code in (301, 302, 303, 307, 308):
+                location = str(exc.headers.get("Location") or "") if exc.headers else ""
+                return _redirect_probe_result(
+                    lane, origin, code, location, env_name, field_name, ep_field
+                )
+            if code in (401, 403):
+                return {
+                    "lane": lane,
+                    "endpoint": origin,
+                    "status": "fail",
+                    "kind": "auth_rejected",
+                    "http_status": code,
+                    "message": (
+                        f"SYNC AUTH: {lane} bearer token rejected by {origin} (HTTP {code})."
+                    ),
+                    "remediation": (
+                        f"Renew the {lane} bearer token and update {env_name} "
+                        f"(or reauthenticate Cloudflare Access if fronting {origin}), "
+                        "then re-run `aitopsy doctor`."
+                    ),
+                }
+            return {
+                "lane": lane,
+                "endpoint": origin,
+                "status": "warn",
+                "kind": "http_error",
+                "http_status": code,
+                "message": f"SYNC AUTH: {lane} probe to {origin} returned HTTP {code}.",
+                "remediation": (
+                    f"Check aitopsy server health at {origin}, then re-run `aitopsy doctor`."
+                ),
+            }
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) and exc.reason else exc
+        err_kind = type(reason).__name__
+        return {
+            "lane": lane,
+            "endpoint": origin,
+            "status": "warn",
+            "kind": "unreachable",
+            "http_status": None,
+            "message": (
+                f"SYNC AUTH: {lane} endpoint ({origin}) unreachable ({err_kind}); "
+                "live auth check skipped."
+            ),
+            "remediation": (
+                f"Check network or tunnel connectivity to {origin}, then re-run `aitopsy doctor`."
+            ),
+        }
+
+
+def probe_sync_auth(sync: Any, *, timeout_s: float = 1.5) -> list[dict[str, Any]]:
+    """Probe configured ``aitopsy_server`` endpoints for opaque-token or CF Access rejection."""
+    from aitopsy.commands.ux_cmd import sync_lane_token_states
+
+    if sync.backend != "aitopsy_server":
+        return []
+    results: list[dict[str, Any]] = []
+    for lane, _field, env_name, state, token in sync_lane_token_states(sync):
+        if state != "ok":
+            continue
+        raw_ep = (sync.private_endpoint if lane == "private" else sync.endpoint) or ""
+        if not raw_ep.strip():
+            continue
+        results.append(_probe_single_sync_lane(lane, raw_ep, env_name, token, timeout_s=timeout_s))
+    return results
+
+
+def _mirror_export_checks(ctx: CommandContext) -> list[dict[str, Any]]:
+    """Surface frozen, incomplete, or stale mirror exports using cached metadata only."""
+    from aitopsy.commands.find_cmd import export_health_entries, format_export_warnings
+    from aitopsy.commands.ux_cmd import (
+        WEB_EXPORT_REMEDY,
+        _mirror_lane_stats,
+        sync_credential_warnings,
+        web_export_warnings,
+    )
+
+    raw_out = ctx.config.transcripts.out or "~/aitopsy-transcripts"
+    mirror_dir = Path(raw_out).expanduser()
+    lanes = _mirror_lane_stats(mirror_dir / "open") + _mirror_lane_stats(mirror_dir / "hidden")
+    checks = []
+    stale = web_export_warnings(lanes)
+    if stale:
+        checks.append(_check("mirror.web_export", "warn", " | ".join(stale), WEB_EXPORT_REMEDY))
+    auth = sync_credential_warnings(ctx.config.sync)
+    live = probe_sync_auth(ctx.config.sync)
+    if auth or live:
+        messages = [msg for msg, _ in auth]
+        fixes = [fix for _, fix in auth]
+        statuses = ["warn"] * len(auth)
+        for item in live:
+            statuses.append(str(item["status"]))
+            if item["status"] != "pass" or not auth:
+                messages.append(str(item["message"]))
+            if item["remediation"]:
+                fixes.append(str(item["remediation"]))
+        overall = "fail" if "fail" in statuses else ("warn" if "warn" in statuses else "pass")
+        checks.append(_check(
+            "sync.auth",
+            overall,
+            " ".join(messages),
+            " ".join(fixes) if fixes else None,
+        ))
+    entries = export_health_entries(mirror_dir, ctx.paths.cache_dir)
+    if not entries:
+        return checks
+    warnings = format_export_warnings(entries, mirror_dir, lane="open")
+    if warnings:
+        frozen_or_incomplete = any(
+            ent.get("open_frozen") is True or ent.get("complete") is False for ent in entries
+        )
+        quoted = shlex.quote(str(mirror_dir))
+        remediation = (
+            f"run `aitopsy transcripts --out {quoted} --explain --json`"
+            if frozen_or_incomplete
+            else f"run `aitopsy status --out {quoted}`"
+        )
+        checks.append(_check("mirror.export", "warn", " | ".join(warnings), remediation))
+    else:
+        message = f"open mirror export complete ({len(entries)} machine(s))"
+        checks.append(_check("mirror.export", "pass", message))
+    return checks
+
+
 def doctor_report(ctx: CommandContext) -> dict[str, Any]:
     survey = host_survey()
     checks = [
@@ -518,6 +797,7 @@ def doctor_report(ctx: CommandContext) -> dict[str, Any]:
                                  "restore the state dir from backup"))
     checks.extend(_config_checks(ctx))
     checks.extend(_sink_checks(ctx))
+    checks.extend(_mirror_export_checks(ctx))
     checks.append(
         _check(
             "helpers.uv",
@@ -545,6 +825,7 @@ __all__ = [
     "host_survey",
     "inspect_board",
     "mount_fstype",
+    "probe_sync_auth",
     "readonly_board",
     "run_doctor",
     "run_probe",

@@ -55,9 +55,11 @@ from aitopsy.sources._util import (
     holds_private_payload,
     iso_ts,
     iter_jsonl,
+    local_workspace_path,
     peer_thread,
     reasoning_content,
     sample_jsonl_keys,
+    sha256_hex,
     usage_tokens,
     validate_zstd,
     visible_tool_output,
@@ -303,7 +305,8 @@ class CodexAdapter(BaseAdapter):
             refs = [self.ref(snapshot, key, rel) for key in sessions]
             return refs, unreadable
         empty: list[NativeChatRef] = []
-        tails = snapshot.watermark.get("partial_tail_bytes")
+        clipped = snapshot.watermark.get("clipped_first_rows")
+        clipped_ids = set(clipped) if clipped is not None else None
         for rel, path in self.files(snapshot):
             # A duplicate native ID may be shadowed by a plain rollout and never
             # reach read_chat. Every admitted archive still has to be intact.
@@ -311,11 +314,14 @@ class CodexAdapter(BaseAdapter):
                 validate_zstd(path)
             first = next((obj for *_pos, obj in iter_jsonl(path) if obj is not None), None)
             # Keep empty rollout IDs in the manifest for ownership and coverage.
-            # A zero-length frozen file can also be a clipped first row: only
-            # classify it as empty if the snapshot confirms no partial tails.
-            if first is None and (path.stat().st_size or tails != 0):
-                unreadable.append(rel)
-                continue
+            # An unrelated append cannot make a placeholder unreadable. Older
+            # snapshots only have a store total, so retain their conservative check.
+            if first is None:
+                partial = (sha256_hex(rel) in clipped_ids if clipped_ids is not None
+                           else snapshot.watermark.get("partial_tail_bytes") != 0)
+                if path.stat().st_size or partial:
+                    unreadable.append(rel)
+                    continue
             target = empty if first is None else refs
             target.append(self.ref(snapshot, _native_id_for(rel, first), rel))
         # Manifest dedup keeps the first file for an ID. A placeholder must
@@ -428,20 +434,28 @@ class CodexAdapter(BaseAdapter):
                         yield from pending
                         pending.clear()
                 continue
-            if etype == "turn_context":
+            if etype in ("session_meta", "turn_context"):
+                previous = ctx.get("cwd")
                 ctx.update({k: payload[k] for k in ("cwd", "model")
                             if isinstance(payload.get(k), str) and payload[k]})
-                continue
-            if etype == "session_meta":
-                ctx.update({k: payload[k] for k in ("cwd", "model")
-                            if isinstance(payload.get(k), str) and payload[k]})
-                meta = {
-                    k: payload[k]
-                    for k in ("id", "cwd", "originator", "cli_version")
-                    if k in payload
-                }
-                meta = {**ctx, **meta}
-                text = str(payload.get("instructions") or "")
+                keys = ("workspace_root", "project_root", "workspace", "workspace_path")
+                aliases = tuple(dict.fromkeys(
+                    alias for key in keys if (alias := local_workspace_path(payload.get(key)))
+                ))
+                if aliases:
+                    ctx.setdefault("cwd", aliases[0])
+                # Keep path-only observations even if no message follows the context.
+                # The kernel uses their metadata without creating a conversation turn.
+                if etype == "turn_context" and not aliases and previous == ctx.get("cwd"):
+                    continue
+                meta = {**ctx}
+                if aliases:
+                    meta["workspace_aliases"] = aliases
+                text = ""
+                if etype == "session_meta":
+                    meta.update({k: payload[k] for k in ("id", "originator", "cli_version")
+                                 if k in payload})
+                    text = str(payload.get("instructions") or "")
                 rec = make_record(
                     seq=seq,
                     role="system",

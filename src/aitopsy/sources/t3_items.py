@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from aitopsy.domain.evidence import AuthorKind, MessageKind
+from aitopsy.evidence.status import is_non_success, tool_status_category
 from aitopsy.sources import _visibility as vis
 from aitopsy.sources._util import (
     first_str,
@@ -65,14 +66,18 @@ def _tool_pair(loc: str, payload: dict[str, Any], meta: dict[str, Any], call: st
     meta = {**meta, **telemetry}
     out = [_row(f"{loc}#/input", "assistant", AuthorKind.TOOL_CALL, MessageKind.TOOL_IO, call,
                 payload, meta)]
-    if output not in (None, "", [], {}):
+    # A failed tool can be silent. Preserve its outcome without inventing output.
+    has_output = output not in (None, "", [], {})
+    rmeta = meta.copy()
+    if category := tool_status_category(meta.get("status")):
+        rmeta["tool_status"] = category
+    if has_output or is_non_success(rmeta):
         out_hid = isinstance(output, dict) and (
             vis.declared_hidden(output, type_keys=()) or vis.explicitly_hidden(output)
         )
-        dumped = "" if out_hid else _dump(output)
+        dumped = "" if out_hid or not has_output else _dump(output)
         if not dumped and holds_private_payload(output):
             out_hid = True
-        rmeta = {**meta, "status": payload.get("status")}
         row = _row(
             f"{loc}#/output", "tool", AuthorKind.TOOL_RESULT, MessageKind.TOOL_IO,
             dumped, payload, rmeta,
@@ -121,7 +126,7 @@ def _decode_item(payload: dict[str, Any], locator: str, base: dict[str, Any]) ->
     itype = str(payload.get("type") or "")
     if itype in _SKIP_TYPES or not itype:
         return []
-    meta = {**base, "item_type": itype, "status": payload.get("status")}
+    meta = {**base, "item_type": itype, "status": payload.get("status") or base.get("status")}
     mdl = first_str(payload, "executedModel", "model", "modelId")
     if mdl:
         meta["model"] = mdl.strip()[:120]
@@ -237,26 +242,38 @@ def _question_rows(loc: str, payload: dict[str, Any], meta: dict[str, Any]) -> l
     return rows
 
 
+def has_rowid(conn: sqlite3.Connection, table: str) -> bool:
+    """Probe only the column, including on SQLite versions before PRAGMA table_list."""
+    try:
+        conn.execute(f'SELECT rowid FROM "{table}" LIMIT 0')
+    except sqlite3.OperationalError as exc:
+        if "no such column: rowid" not in str(exc):
+            raise
+        return False
+    return True
+
+
 def turn_item_rows(conn: sqlite3.Connection, tables: set[str], thread_id: str) -> list[dict]:
     """Every turn item of ``thread_id`` in display order (positions table when present)."""
+    tie = "rowid" if has_rowid(conn, TURN_ITEMS) else "turn_item_id"
     if ITEM_POSITIONS in tables:
         sql = (f"SELECT t.*, COALESCE(p.ordinal, t.ordinal) AS display_ordinal FROM {TURN_ITEMS} "
                f"t LEFT JOIN {ITEM_POSITIONS} p ON p.thread_id = t.thread_id "
                "AND p.turn_item_id = t.turn_item_id WHERE t.thread_id = ? "
-               "ORDER BY display_ordinal, t.rowid")
+               f"ORDER BY display_ordinal, t.{tie}")
     else:
-        sql = f"SELECT * FROM {TURN_ITEMS} WHERE thread_id = ? ORDER BY ordinal, rowid"
+        sql = f"SELECT * FROM {TURN_ITEMS} WHERE thread_id = ? ORDER BY ordinal, {tie}"
     out: list[dict[str, Any]] = []
     for r in conn.execute(sql, (thread_id,)):
         payload = loads(r["payload_json"])
         if not isinstance(payload, dict):
             continue
         payload.setdefault("type", r["type"])
+        raw_row = {k: r[k] for k in r.keys()}  # noqa: SIM118
         base = {"turn_item_id": r["turn_item_id"], "run_id": r["run_id"],
                 "provider_thread_id": r["provider_thread_id"],
                 "provider_turn_id": r["provider_turn_id"], "schema": "statev2-items",
-                "harness": "t3_code"}
-        raw_row = {k: r[k] for k in r.keys()}  # noqa: SIM118
+                "harness": "t3_code", "status": raw_row.get("status")}
         out.extend(
             decode_item(
                 payload,
@@ -275,6 +292,10 @@ def _event_item(payload: Any) -> dict[str, Any] | None:
         value = payload.get(key)
         if isinstance(value, dict) and value.get("type"):
             return value
+    if payload.get("type") in ("command_execution", "dynamic_tool") and (
+        "exitCode" in payload or "status" in payload
+    ):
+        return payload
     return payload if payload.get("type") and ("text" in payload or "input" in payload) else None
 
 

@@ -15,6 +15,7 @@ import hashlib
 import json
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -143,10 +144,34 @@ def schedule_dir(ctx: CommandContext) -> Path:
     return ctx.paths.state_dir / "schedules"
 
 
+def schedule_summary(directory: Path) -> dict[str, Any]:
+    """Distinguish a generated spec from any active user timers, including external ones."""
+    summary = {"installed": (directory / MANIFEST).is_file(), "host_active": None,
+               "host_units": []}
+    if not sys.platform.startswith("linux"):
+        return summary
+    try:
+        unit_dir = Path.home() / ".config" / "systemd" / "user"
+        units = sorted(p.name for p in unit_dir.glob("aitopsy*.timer") if p.is_file())
+        summary["host_units"] = units
+        if units:
+            check = subprocess.run(
+                ["systemctl", "--user", "is-active", *units], timeout=1.5,
+                capture_output=True, check=False,
+            )
+            # is-active succeeds if any listed unit is active. A missing bus is unknown.
+            if check.returncode in (0, 3):
+                summary["host_active"] = check.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return summary
+
+
 def _status(directory: Path) -> dict[str, Any]:
     manifest_path = directory / MANIFEST
-    if not manifest_path.is_file():
-        return {"installed": False, "directory": str(directory), "host_active": None}
+    summary = schedule_summary(directory)
+    if not summary["installed"]:
+        return {**summary, "directory": str(directory)}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     files = {}
     for name, digest in manifest.get("files", {}).items():
@@ -155,12 +180,10 @@ def _status(directory: Path) -> dict[str, Any]:
         files[name] = {"present": current is not None, "valid": current == digest}
     valid = bool(files) and all(f["valid"] for f in files.values())
     return {
-        "installed": True,
+        **manifest,
+        **summary,
         "valid": valid,
         "directory": str(directory),
-        **manifest,
-        # A local spec and checksum cannot tell us whether the host job exists.
-        "host_active": None,
         "file_status": files,
     }
 
@@ -213,4 +236,5 @@ __all__ = [
     "run_bench",
     "run_schedule",
     "runner_argv",
+    "schedule_summary",
 ]

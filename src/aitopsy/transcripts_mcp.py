@@ -13,7 +13,6 @@ import math
 import os
 import re
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -34,6 +33,8 @@ from aitopsy.telemetry import (
     query_telemetry_events,
     summarize_telemetry_root,
 )
+from aitopsy.transcript_lanes import _lane_check_parts as _lane_check_parts
+from aitopsy.transcript_lanes import validate_lane_root
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "aitopsy-transcripts", "version": __version__}
@@ -303,29 +304,6 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _lane_check_parts(resolved: Path) -> tuple[str, ...]:
-    """Path components checked for ``hidden`` / ``private`` lane names.
-
-    Accounts for macOS ``/private/var/...`` and ``/private/tmp/...`` system prefixes and
-    the OS temporary-directory root while still rejecting ``<tmp>/hidden`` or ``<tmp>/private``.
-    """
-    try:
-        temp_root = Path(tempfile.gettempdir()).resolve()
-        if resolved.is_relative_to(temp_root):
-            return resolved.relative_to(temp_root).parts
-    except OSError:
-        pass
-    parts = resolved.parts
-    if (
-        len(parts) >= 3
-        and parts[0] in ("/", "\\")
-        and parts[1].lower() == "private"
-        and parts[2].lower() in ("var", "tmp", "etc")
-    ):
-        return parts[2:]
-    return parts
-
-
 def _as_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
@@ -355,25 +333,7 @@ class TranscriptStore:
     machine_dir_resolver: Callable[[], dict[str, Path]] | None = None
 
     def __post_init__(self) -> None:
-        if self.allowed_lane not in ("open", "hidden"):
-            raise UsageError(f"unsupported allowed_lane: {self.allowed_lane!r}")
-        resolved = self.root.expanduser().resolve()
-        if self.allowed_lane == "open":
-            bad_lane = any(
-                part.lower() in ("hidden", "private") for part in _lane_check_parts(resolved)
-            )
-            if not bad_lane and resolved.is_dir():
-                for child in ("hidden", "private"):
-                    cand = resolved / child
-                    if cand.exists() or cand.is_symlink():
-                        bad_lane = True
-                        break
-            if bad_lane:
-                raise UsageError(
-                    "refusing to serve a hidden/ or private/ directory (or mixed parent root) "
-                    "over transcripts-mcp; point --root at open/ only"
-                )
-        object.__setattr__(self, "root", resolved)
+        object.__setattr__(self, "root", validate_lane_root(self.root, self.allowed_lane))
 
     def _resolve_machine_dirs(self) -> dict[str, Path] | None:
         if self.machine_dir_resolver is None:

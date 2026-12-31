@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
 from aitopsy.errors import UsageError
+
+TOOL_STATUS_KEY = "tool_status"
+NON_SUCCESS = frozenset({"failed", "cancelled", "timeout"})
+
+
+def is_non_success(status: Mapping[str, Any]) -> bool:
+    """An explicit failure: ``is_error``, a non-zero exit or a failed/stopped category."""
+    code = status.get("exit_code")
+    return (status.get("is_error") is True
+            or (isinstance(code, int) and not isinstance(code, bool) and code != 0)
+            or status.get(TOOL_STATUS_KEY) in NON_SUCCESS)
 
 
 def timestamp_key(value: str | None) -> str | None:
@@ -221,6 +233,8 @@ class Episode:
 
 
 __all__ = [
+    "NON_SUCCESS",
+    "TOOL_STATUS_KEY",
     "AuthorKind",
     "CanonicalEvent",
     "ContentBlock",
@@ -231,5 +245,6 @@ __all__ = [
     "SpanRef",
     "TurnSegment",
     "hash8",
+    "is_non_success",
     "timestamp_key",
 ]

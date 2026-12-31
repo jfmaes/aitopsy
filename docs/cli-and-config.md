@@ -167,7 +167,8 @@ remediation}`. Checks: `python.version`, `sqlite.features`, `state.wal_safe`,
 `sources.permissions`, `outbox.health`, `config.integrity`, `config.permissions`
 (group/world-writable config is a warning), `sinks.reachable`, `helpers.uv`.
 `data`: `status`, `summary {pass, warn, fail}`, `checks`, `paths`. `--strict` turns any
-failing check into exit `4`.
+failing check into exit `4`. Mirror checks also warn about incomplete exports,
+stale web archives and missing or expired server tokens when applicable.
 
 ### `import-export`
 
@@ -181,6 +182,27 @@ into `<state_dir>/inbox` through the bounded archive unpacker, and register it a
 re-importing the same file returns `already_registered: true`. `--provider` overrides
 auto-detection. `data`: `already_registered`, `store_id`, `adapter_id`, `provider`,
 `snapshot_id`, `path`, `members`, `next` (`"aitopsy plan-run --json"`).
+
+To stage completed downloads from all resolved profiles, including the Windows
+profile under WSL, run the following command without a path or `--provider`.
+
+```sh
+aitopsy import-export --scan-drops --json
+```
+
+The scan checks the top level of `Downloads` and `Desktop`. It applies source
+exclusions and restricted terms before opening files, skips symlinks, and
+validates each recognized archive or JSON export before registration. It returns
+four counts. `scanned_dirs` counts folders read, `imported` counts new stores,
+`already_registered` counts repeat downloads, and `skipped_incomplete` counts
+unfinished downloads and unreadable, unsafe or incomplete candidates. Browser
+suffixes `.crdownload`, `.part`, `.partial`, `.download` and `.tmp` are skipped.
+Unrelated files and excluded paths stay out of the report.
+
+Staging leaves the downloads in place. `plan-run` reads the state inbox.
+To refresh a mirror, rerun your usual `transcripts` command with the downloads
+still present or include the inbox as an additional `--root` after the profile
+root. Existing isolation and `hidden/` rules still apply.
 
 ### `plan-run`
 
@@ -853,8 +875,11 @@ explicit config path. The default is weekly at 03:00 using the native scheduler.
 The response includes the host's `activation_commands` for separate approval.
 
 `status` reports whether a local manifest exists (`installed`) and whether the
-files still match its checksums (`valid`). The host scheduler is never inspected,
-so `host_active` is always `null`. Check the host directly to confirm activation.
+files still match its checksums (`valid`). On Linux and WSL, `host_units` lists
+`aitopsy*.timer` files in `~/.config/systemd/user/`, even if `installed` is false.
+A read-only `systemctl --user is-active` check reports `host_active` as true if any
+timer is active, false if all are inactive, or null when no timers are found,
+the check is unavailable, or it times out after 1.5 seconds.
 `uninstall` removes generated files. Deactivate any host job separately.
 
 ### `mcp`
@@ -886,7 +911,7 @@ aitopsy status [--out DIR] [--scan] [--root DIR]... [--json]
 aitopsy find [QUERY] [--out DIR] [--lane {open,hidden}] [--files | --summary | --days]
              [--project TEXT] [--harness NAME] [--machine NAME] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
              [--role ROLE] [--tool NAME] [--skill NAME] [--mcp-server NAME] [--model TEXT]
-             [--errors] [--include-delegated] [--limit N] [--offset N] [--json]
+             [--errors] [--include-delegated] [--no-dedupe] [--limit N] [--offset N] [--json]
 aitopsy audit-mirror [--out DIR] [--lane {open,hidden}] [--project TEXT] [--harness NAME]
                      [--machine NAME] [--model TEXT] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
                      [--include-delegated] [--limit N] [--html FILE] [--json]
@@ -897,18 +922,50 @@ aitopsy skill {show,install} [--target {agents,claude,codex,cursor}] [--dir DIR]
   When interactive and `--detail` is omitted, it asks whether to default to fast `prose` or
   `full` command/tool traces. Symlinked existing configs are reported as `exists` without error;
   `--force` only overwrites an unmodified starter template and refuses files with custom rules.
-- **`status`** reads mirror manifests and cached export metadata in sub-second time by default,
+- **`status`** reads mirror manifests and cached export metadata by default,
   reports the active `config.toml` origin (`flag`, `env`, or `default`) and symlink target,
   warns when any isolation mode is set to `"open"`, and lists installed AI agent skills. Pass
   `--scan` (or `--root DIR`) to probe live local harness stores.
   The `last_exports[].open_unknown_workspaces` counts include open delegated chats,
   grouped by harness. An empty map means zero. An absent field means the count is
   unavailable. A stale report describes the previous export. The `hidden` map tracks
-  routing reasons separately.
+  routing reasons separately. `OPEN FROZEN` includes known issue codes and
+  `not_written` counts. A missing cause in an older cache is marked unavailable.
+  Each machine in `mirror.open` and `mirror.hidden` reports `harnesses` with
+  conversation counts and the newest indexed timestamp (`latest_activity`).
+  `WEB EXPORT UNKNOWN` means the provider has indexed conversations but no
+  machine or lane reports a usable activity timestamp. After staging, rerun
+  your usual `aitopsy transcripts` command with the export in scope and check
+  `latest_activity` in `aitopsy status --json`.
+  Older manifests use a bounded, read-only telemetry query. `WEB EXPORT STALE`
+  indicates that the newest indexed conversation for that web provider across
+  all machines and lanes is over 30 days old. The `schedule` block reports the
+  local spec and host timers. With `[sync].backend = "aitopsy_server"`, status
+  and doctor check each lane's `token_env` or `private_token_env` in the
+  current process. If the variable is unset or blank, set it in your shell
+  before syncing manually. A scheduled service may use different credentials,
+  so this warning alone tells you nothing about its health.
+  They can flag a JWT expiry without contacting the server. An opaque token's
+  expiry and server acceptance cannot be determined offline.
 - **`find`** queries exported transcript mirrors read-only (`open/` by default; `--lane hidden`
   locally only). By default it runs instant SQLite FTS5 event search (falling back to Markdown
   search when no `telemetry.sqlite` exists); `--files` searches Markdown directly, `--summary`
   shows aggregated harness/model/tool/error rollups, and `--days` lists daily index files.
+  `--errors` selects tool results before pagination using the same criteria as summary
+  and audit counts. A true error flag, nonzero exit, failure, cancellation or timeout
+  counts even if another field indicates success. A stored error signature alone counts
+  only when the error flag and exit code are absent and status is not `succeeded`.
+  The CLI labels these hits `[signature only]`. The MCP `is_error` filter still matches
+  the literal flag. Re-export older mirrors to refresh inferred flags and signatures.
+  Event search groups matching prose from distinct harnesses in the same project on
+  the same machine. Each echo must be within five minutes of the newest event in its
+  group, or within one minute for text under 24 characters or at most three words.
+  Results report `echo_count`, `echo_harnesses` and `duplicates_collapsed`. Pass `--no-dedupe`
+  to inspect every raw event row.
+  Local `find` skips full-file SHA-256 and table-wide `typeof` scans while preserving
+  symlink, header, manifest, schema, metadata, and per-row type checks; when the cached
+  export status reports `open_frozen`, `complete=false`, or `stale`, `find`,
+  `audit-mirror`, and `doctor` surface warnings with exact remediation commands.
 - **`audit-mirror`** runs a read-only crime-scene audit directly over exported `telemetry.sqlite`
   mirrors (zero LLM calls, zero board setup): flags unverified completion claims using the same
   `DONE_CLAIM_RE` + `verification_gap` rules as Tier-0 `D10` and `aitopsy lessons`, and prints

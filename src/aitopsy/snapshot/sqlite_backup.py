@@ -28,6 +28,7 @@ import hashlib
 import os
 import shutil
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from urllib.parse import quote
 
 from aitopsy.domain.source import Snapshot, SnapshotMethod
 from aitopsy.errors import AccessError, UsageError, VerificationError
+from aitopsy.paths import wal_unsafe_reason
 from aitopsy.snapshot._common import (
     make_read_only,
     place,
@@ -47,7 +49,9 @@ from aitopsy.snapshot._common import (
 )
 
 MAX_WATERMARK_TABLES = 500
-_TRANSIENT = ("locked", "busy")
+_MOUNTS_FILE = Path("/proc/mounts")
+_WAL_HEADER_BYTES = 32
+_WAL_MAGICS = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
 
 
 def sqlite_uri(path: str | os.PathLike[str], **params: str) -> str:
@@ -160,12 +164,54 @@ def capture_watermark(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def _is_transient(exc: sqlite3.OperationalError) -> bool:
-    return any(word in str(exc).lower() for word in _TRANSIENT)
+def _mount_fstype(path: Path, mounts_file: Path | None = None) -> str | None:
+    """Filesystem type of the mount holding ``path`` (Linux only; ``None`` elsewhere)."""
+    target_mounts = _MOUNTS_FILE if mounts_file is None else mounts_file
+    if mounts_file is None and not sys.platform.startswith("linux"):
+        return None
+    try:
+        lines = target_mounts.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    try:
+        target = path.resolve().as_posix()
+    except OSError:
+        target = path.absolute().as_posix()
+    best: tuple[int, str] | None = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount = parts[1].replace("\\040", " ")
+        prefix = mount.rstrip("/") + "/"
+        if (target == mount or target.startswith(prefix) or mount == "/") and (
+            best is None or len(mount) > best[0]
+        ):
+            best = (len(mount), parts[2])
+    return best[1] if best else None
+
+
+def _is_wal_unsafe(source: Path, mounts_file: Path | None = None) -> bool:
+    """True when ``source`` lives on a cross-OS or network filesystem unsafe for WAL mmap."""
+    try:
+        resolved = source.resolve()
+    except OSError:
+        resolved = source
+    return wal_unsafe_reason(resolved, _mount_fstype(resolved, mounts_file)) is not None
 
 
 def _wal_path(source: Path) -> Path:
     return source.with_name(source.name + "-wal")
+
+
+def _read_wal_header(path: Path) -> bytes | None:
+    """Read the 32-byte SQLite WAL header, or ``None`` if absent/truncated/unreadable."""
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(_WAL_HEADER_BYTES)
+    except OSError:
+        return None
+    return header if len(header) == _WAL_HEADER_BYTES else None
 
 
 def _file_sig(path: Path) -> tuple[int, int] | None:
@@ -230,29 +276,93 @@ def _readonly_backup(source: Path, partial: Path, frozen: bool = False) -> None:
 
 
 def _wal_cocopy(source: Path, partial: Path, staging: Path, attempts: int = 5) -> None:
-    """Copy ``db`` + ``-wal`` as a stable pair into fresh staging, replay, and back up."""
+    """Copy ``db`` + ``-wal`` as a consistent pair into fresh staging, replay, and back up.
+
+    Initial attempts require exact ``(db, wal)`` signature stability. Later attempts
+    accept an append-only ``-wal`` tail when ``db`` is unchanged, ``-wal`` did not
+    shrink, and the 32-byte WAL header is unchanged before copy, in the copy, and
+    after copy (proving no checkpoint/restart occurred), gated by ``PRAGMA quick_check``.
+    """
     wal = _wal_path(source)
-    for _ in range(attempts):
+    exact_attempts = max(1, attempts // 2)
+    last_err: Exception | None = None
+    for attempt in range(attempts):
         copy_dir = unique_subdir(staging, "cocopy")  # fresh per attempt: no stale sidecars
         db_copy = copy_dir / source.name
-        before = (_file_sig(source), _file_sig(wal))
-        shutil.copyfile(source, db_copy)
-        if wal.exists():
-            shutil.copyfile(wal, _wal_path(db_copy))
-        if (_file_sig(source), _file_sig(wal)) == before:
-            break
-        remove_tree(copy_dir)
-        time.sleep(0.05)
-    else:
-        raise AccessError(
-            f"store kept changing while co-copying db+WAL: {source}",
-            details={"status": "LOCKED", "path": str(source)},
+        wal_copy = _wal_path(db_copy)
+        before_db = _file_sig(source)
+        before_wal = _file_sig(wal)
+        before_hdr = (
+            _read_wal_header(wal)
+            if before_wal is not None and before_wal[0] >= _WAL_HEADER_BYTES
+            else None
         )
-    src = sqlite3.connect(db_copy)  # private copy: replaying the WAL here is safe
-    try:
-        _backup_from(src, partial)
-    finally:
-        src.close()
+        try:
+            shutil.copyfile(source, db_copy)
+            if wal.exists():
+                shutil.copyfile(wal, wal_copy)
+            elif before_wal is not None:
+                raise FileNotFoundError("WAL disappeared during co-copy")
+        except FileNotFoundError as exc:
+            last_err = exc
+            remove_tree(copy_dir)
+            time.sleep(0.05)
+            continue
+        after_db = _file_sig(source)
+        after_wal = _file_sig(wal)
+        header_ok = True
+        if before_hdr is not None:
+            header_ok = (
+                _read_wal_header(wal_copy) == before_hdr
+                and _read_wal_header(wal) == before_hdr
+            )
+        exact_ok = header_ok and (after_db, after_wal) == (before_db, before_wal)
+        copied_wal_sig = _file_sig(wal_copy) if wal_copy.exists() else None
+        append_ok = (
+            attempt >= exact_attempts
+            and header_ok
+            and before_db is not None
+            and after_db == before_db
+            and before_wal is not None
+            and after_wal is not None
+            and after_wal[0] >= before_wal[0] > 0
+            and before_hdr is not None
+            and before_hdr[:4] in _WAL_MAGICS
+            and copied_wal_sig is not None
+            and copied_wal_sig[0] >= before_wal[0]
+        )
+        if not exact_ok and not append_ok:
+            remove_tree(copy_dir)
+            time.sleep(0.05)
+            continue
+        accepted_append = not exact_ok
+        try:
+            src = sqlite3.connect(db_copy)  # private copy: replaying the WAL here is safe
+            try:
+                _backup_from(src, partial)
+            finally:
+                src.close()
+            if accepted_append:
+                quick_ok, _ = _finalize(partial, verify=True)
+                if quick_ok is not True:
+                    partial.unlink(missing_ok=True)
+                    remove_tree(copy_dir)
+                    time.sleep(0.05)
+                    continue
+            return
+        except sqlite3.DatabaseError as exc:
+            if not accepted_append:
+                raise
+            last_err = exc
+            partial.unlink(missing_ok=True)
+            time.sleep(0.05)
+        finally:
+            remove_tree(copy_dir)
+    detail = f": {last_err}" if last_err is not None else ""
+    raise AccessError(
+        f"store kept changing while co-copying db+WAL: {source}{detail}",
+        details={"status": "LOCKED", "path": str(source)},
+    )
 
 
 def _immutable_read(source: Path, partial: Path, frozen: bool = False) -> None:
@@ -269,20 +379,28 @@ def _run_strategies(
     source: Path, partial: Path, staging: Path, retries: int, frozen: bool = False
 ) -> str:
     last: Exception | None = None
+    wal_unsafe = _is_wal_unsafe(source)
     for attempt in range(retries):
-        for name, func in (
-            ("readonly_backup", lambda: _readonly_backup(source, partial, frozen)),
-            ("wal_cocopy", lambda: _wal_cocopy(source, partial, staging)),
-            ("immutable_read", lambda: _immutable_read(source, partial, frozen)),
-        ):
+        if wal_unsafe:
+            strategies: tuple[tuple[str, Any], ...] = (
+                (
+                    ("immutable_read", lambda: _immutable_read(source, partial, frozen)),
+                    ("wal_cocopy", lambda: _wal_cocopy(source, partial, staging)),
+                )
+                if verified_frozen(source)
+                else (("wal_cocopy", lambda: _wal_cocopy(source, partial, staging)),)
+            )
+        else:
+            strategies = (
+                ("readonly_backup", lambda: _readonly_backup(source, partial, frozen)),
+                ("wal_cocopy", lambda: _wal_cocopy(source, partial, staging)),
+                ("immutable_read", lambda: _immutable_read(source, partial, frozen)),
+            )
+        for name, func in strategies:
             partial.unlink(missing_ok=True)
             try:
                 func()
                 return name
-            except sqlite3.OperationalError as exc:
-                last = exc
-                if _is_transient(exc):
-                    break  # back off, then restart from the safest strategy
             except (sqlite3.DatabaseError, OSError, AccessError) as exc:
                 last = exc
         time.sleep(min(0.05 * (2**attempt), 1.0))

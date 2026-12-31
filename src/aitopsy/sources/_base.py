@@ -52,7 +52,7 @@ DIGEST_META_KEYS = (
     "isCompactSummary", "isSidechain", "is_sidechain", "delegation_id", "peer_thread_id",
     "pasted_contents", "has_pasted", "is_paste", "pasted", "provider_session_id",
     "providerSessionId", "parent_session_id", "parentSessionId", *TRUSTED_PATH_KEYS,
-    "uuid", "model",
+    "workspace_aliases", "uuid", "model",
     "command", "cmd", "exit_code", "tool", "tool_name", "path", "file_path", "approval",
     "approval_status", "unparseable", "project", "project_hint", "label", "labels",
 )
@@ -327,6 +327,14 @@ class BaseAdapter:
             return (rel in wanted or rel in dirs) and (admit is None or admit(rel))
 
         return take_snapshot(spec, patterns=self.freeze_patterns, path_filter=subset)
+
+    def member_group(self, rel: str) -> str | None:
+        """Optional conversation group key for member ``rel`` (``None``: one file per member)."""
+        return None
+
+    def sqlite_chat_fingerprints(self, snapshot: Snapshot) -> dict[str, str] | None:
+        """Optional ``native_id -> digest`` map for SQLite stores (``None``: read all chats)."""
+        return None
 
     def member_links(self, snapshot: Snapshot, rel: str) -> list[dict[str, Any]]:
         """Link edges member ``rel`` yields by itself (:meth:`links` is their union)."""

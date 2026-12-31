@@ -21,13 +21,25 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from aitopsy.domain.evidence import AuthorKind, CanonicalEvent, MessageKind, Occurrence
 from aitopsy.errors import PolicyBlockedError, UsageError
-from aitopsy.evidence.compaction import TOOL_ID_KEYS
-from aitopsy.evidence.normalization_types import NormalizedConversation, RawConversation, RawTurn
-from aitopsy.policy.pii import residual_findings, sanitize
+
+if TYPE_CHECKING:
+    from aitopsy.domain.evidence import CanonicalEvent, Occurrence
+    from aitopsy.evidence.normalization_types import (
+        NormalizedConversation,
+        RawConversation,
+        RawTurn,
+    )
+
+
+def sanitize(value: str, **kwargs: Any) -> Any:
+    """Load writer-only masking policy on first use, keeping the local reader lightweight."""
+    from aitopsy.policy.pii import sanitize as mask
+
+    return mask(value, **kwargs)
+
 
 _DEFAULT_SANITIZE = sanitize
 
@@ -353,6 +365,8 @@ def _parse_call_text(text: str) -> tuple[str | None, dict[str, Any]]:
 
 def _is_eligible_reasoning(event: CanonicalEvent, raw_turn: RawTurn | None) -> bool:
     """True only for positively verified assistant reasoning (never hidden non-thinking rows)."""
+    from aitopsy.domain.evidence import AuthorKind, MessageKind
+
     if event.kind is not MessageKind.THINKING or event.author is not AuthorKind.ASSISTANT:
         return False
     if raw_turn is None:
@@ -436,6 +450,8 @@ def _skill_from_path(path: str | None) -> str | None:
 
 
 def _classify_user_skill(event: CanonicalEvent, raw_turn: RawTurn | None) -> str | None:
+    from aitopsy.domain.evidence import AuthorKind
+
     if event.author is not AuthorKind.HUMAN_TYPED:
         return None
     if raw_turn is not None and (
@@ -469,6 +485,8 @@ def _classify_invocation(
     secrets: bool,
 ) -> tuple[str | None, str | None, str | None, str | None, str | None, str | None]:
     """Return ``(invocation_kind, tool_name, mcp_server, skill, plugin, subagent_target)``."""
+    from aitopsy.domain.evidence import AuthorKind
+
     rmeta = (raw_turn.meta if raw_turn else None) or {}
     bmeta = event.blocks[0].meta if event.blocks else {}
 
@@ -730,6 +748,9 @@ def board_event_facets(
     secrets: bool = True,
 ) -> dict[str, dict[str, str]]:
     """Extract sanitized optional board ``events.meta_json`` facets for one normalized batch."""
+    from aitopsy.domain.evidence import AuthorKind, MessageKind
+    from aitopsy.evidence.compaction import TOOL_ID_KEYS
+
     occ_by_id = {o.occurrence_id: o for o in getattr(batch, "occurrences", ()) or ()}
     primaries: Mapping[str, str] = getattr(batch, "primary", None) or {}
     by_raw_id = {r.conv_id: r for r in raws}
@@ -845,6 +866,9 @@ def extract_conversation_telemetry(
     secrets: bool = True,
 ) -> ConversationTelemetry:
     """Build full structured telemetry for one conversation."""
+    from aitopsy.domain.evidence import AuthorKind, MessageKind
+    from aitopsy.evidence.compaction import TOOL_ID_KEYS
+
     if detail not in DETAIL_MODES:
         raise UsageError(f"detail must be one of {', '.join(DETAIL_MODES)}")
     turn_map = _resolve_raw_turns(conv, raws, primaries, occ_by_id)
@@ -1024,7 +1048,8 @@ def extract_conversation_telemetry(
                 failed = bool(
                     is_error is True
                     or (exit_code is not None and exit_code != 0)
-                    or raw_err_sig
+                    or (raw_err_sig and is_error is None and exit_code is None
+                        and tool_status != "succeeded")
                     or tool_status in ("failed", "cancelled", "timeout")
                 )
                 if role == "tool_result" and failed:
@@ -1129,6 +1154,12 @@ def extract_conversation_telemetry(
         )
 
     sorted_days = sorted(days_seen)
+    # The generic reader decodes two official providers. Keep its conservative
+    # classification above and use its provider metadata only for the index label.
+    if harness == "generic_export" and turn_map:
+        provider = next(iter(turn_map.values())).meta.get("harness")
+        if provider in ("gemini_export", "perplexity_export"):
+            harness = provider
     return ConversationTelemetry(
         conv_id=conv.conv_id,
         rel_path=rel_path,
@@ -1180,6 +1211,8 @@ def _strict_open_str(
     secrets: bool = True,
     disabled_rules: tuple[str, ...] = (),
 ) -> str | None:
+    from aitopsy.policy.pii import residual_findings
+
     if value is None:
         return None
     if not value or (not hosts and not secrets):
@@ -1226,6 +1259,8 @@ def _strict_open_body(
     secrets: bool = True,
     disabled_rules: tuple[str, ...] = (),
 ) -> str:
+    from aitopsy.policy.pii import residual_findings
+
     if not value or (not hosts and not secrets):
         return value
     if (
@@ -1370,6 +1405,7 @@ CREATE INDEX idx_events_mcp ON events(mcp_server, tool_name) WHERE mcp_server IS
 CREATE INDEX idx_events_plugin ON events(plugin_name) WHERE plugin_name IS NOT NULL;
 CREATE INDEX idx_events_subagent ON events(subagent_target) WHERE subagent_target IS NOT NULL;
 CREATE INDEX idx_events_conv_turn ON events(conv_id, turn_index);
+CREATE INDEX idx_events_role_ts ON events(event_role, ts_utc DESC, conv_id ASC, turn_index DESC);
 """
 
 
@@ -1759,6 +1795,21 @@ def frozen_open_db_is_safe(
     )
 
 
+def _begin_staging(conn: sqlite3.Connection, *, build_fts: bool) -> None:
+    # executescript commits any pending transaction first. Begin inside the
+    # script so that the header, schema, FTS tables and data commit together.
+    conn.executescript(
+        f"BEGIN IMMEDIATE;\n"
+        f"PRAGMA application_id = {TELEMETRY_APP_ID};\n"
+        f"PRAGMA user_version = {TELEMETRY_SCHEMA_VERSION};\n" + _SCHEMA_SQL
+    )
+    if build_fts and FTS5_AVAILABLE:
+        conn.execute(
+            "CREATE VIRTUAL TABLE events_fts USING fts5("
+            "text, content='events', content_rowid='rowid', tokenize='unicode61')"
+        )
+
+
 class StreamingTelemetryWriter:
     """Stream conversations & events directly into a staging SQLite DB (O(1) RAM per conv)."""
 
@@ -1792,18 +1843,14 @@ class StreamingTelemetryWriter:
         if self.stage_db_path.exists():
             self.stage_db_path.unlink()
         conn = sqlite3.connect(str(self.stage_db_path), isolation_level=None)
-        conn.execute("PRAGMA journal_mode = DELETE")
-        conn.execute("PRAGMA locking_mode = NORMAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute(f"PRAGMA application_id = {TELEMETRY_APP_ID}")
-        conn.execute(f"PRAGMA user_version = {TELEMETRY_SCHEMA_VERSION}")
-        conn.executescript(_SCHEMA_SQL)
-        if self.build_fts and FTS5_AVAILABLE:
-            conn.execute(
-                "CREATE VIRTUAL TABLE events_fts USING fts5("
-                "text, content='events', content_rowid='rowid', tokenize='unicode61')"
-            )
-        conn.execute("BEGIN")
+        try:
+            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute("PRAGMA locking_mode = NORMAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            _begin_staging(conn, build_fts=self.build_fts)
+        except BaseException:
+            conn.close()
+            raise
         self._conn = conn
         return conn
 
@@ -2031,17 +2078,10 @@ def build_telemetry_sqlite(
     conn = sqlite3.connect(str(stage_db_path))
     total_events = 0
     try:
-        conn.execute(f"PRAGMA application_id = {TELEMETRY_APP_ID}")
-        conn.execute(f"PRAGMA user_version = {TELEMETRY_SCHEMA_VERSION}")
         conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute("PRAGMA locking_mode = NORMAL")
         conn.execute("PRAGMA synchronous = FULL")
-        conn.executescript(_SCHEMA_SQL)
-        if FTS5_AVAILABLE:
-            conn.execute(
-                "CREATE VIRTUAL TABLE events_fts USING fts5("
-                "text, content='events', content_rowid='rowid', tokenize='unicode61')"
-            )
+        _begin_staging(conn, build_fts=True)
         with conn:
             conn.executemany(
                 "INSERT INTO meta (key, value) VALUES (?, ?)",
@@ -2152,6 +2192,28 @@ def build_telemetry_sqlite(
     return _sha256_file(stage_db_path), total_events
 
 
+def harness_summary(db: Path, *, legacy: bool = False) -> dict[str, dict[str, Any]]:
+    """Summarize a closed telemetry file. Limit work on older, external mirrors."""
+    uri = db.absolute().as_uri() + "?mode=ro&immutable=1"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
+        conn.execute("PRAGMA trusted_schema = OFF")
+        conn.execute("PRAGMA query_only = ON")
+        activity = "COALESCE(last_ts_utc, first_ts_utc)"
+        if legacy:
+            _set_query_deadline(conn, 0.2)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1 << 20)
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(conversations)")}
+            if {"last_activity", "started_at"} <= columns:
+                activity = "COALESCE(last_activity, started_at)"
+        rows = conn.execute(
+            f"SELECT harness, COUNT(*), MAX({activity}) FROM conversations GROUP BY harness"
+        )
+        return {
+            name: {"conversations": count, "latest_activity": stamp}
+            for name, count, stamp in (rows.fetchmany(256) if legacy else rows)
+        }
+
+
 def publish_staged_telemetry(
     lane_root: Path,
     stage_db_path: Path,
@@ -2167,6 +2229,7 @@ def publish_staged_telemetry(
     events_count: int,
 ) -> None:
     """Atomically publish closed ``stage_db_path`` and last-committed generation manifest."""
+    harnesses = harness_summary(stage_db_path)
     lane_root.mkdir(parents=True, exist_ok=True)
     manifest_path = lane_root / TELEMETRY_MANIFEST_NAME
     db_path = lane_root / TELEMETRY_DB_NAME
@@ -2202,6 +2265,7 @@ def publish_staged_telemetry(
                 "markdown_digest": md_digest,
                 "db_sha256": db_sha256,
                 "conversations": conversations_count,
+                "harnesses": harnesses,
                 "events": events_count,
                 "fts5": FTS5_AVAILABLE,
             },
@@ -2325,6 +2389,7 @@ def _open_validated_machine_db(
     expected_lane: str = "open",
     machine_name: str | None = None,
     deadline: float | None = None,
+    fast_local: bool = False,
 ) -> tuple[sqlite3.Connection | None, bool, str | None]:
     """Return ``(conn, has_fts, skip_reason)`` for one machine folder (or generation dir)."""
     mach = machine_name if machine_name is not None else machine_dir.name
@@ -2380,12 +2445,13 @@ def _open_validated_machine_db(
     if not isinstance(manifest_gen, str) or len(manifest_gen) != 64:
         return None, False, f"{mach}: missing manifest generation"
 
-    try:
-        actual_sha = _sha256_file(db_path)
-    except OSError:
-        return None, False, f"{mach}: failed hashing telemetry.sqlite"
-    if actual_sha != expected_sha:
-        return None, False, f"{mach}: generation digest mismatch (sync in progress)"
+    if not fast_local:
+        try:
+            actual_sha = _sha256_file(db_path)
+        except OSError:
+            return None, False, f"{mach}: failed hashing telemetry.sqlite"
+        if actual_sha != expected_sha:
+            return None, False, f"{mach}: generation digest mismatch (sync in progress)"
 
     if deadline is not None and time.monotonic() >= deadline:
         return None, False, f"{mach}: request time budget exceeded"
@@ -2395,6 +2461,7 @@ def _open_validated_machine_db(
         expected_generation=manifest_gen,
         expected_lane=expected_lane,
         deadline=deadline,
+        fast_local=fast_local,
     )
 
 
@@ -2419,6 +2486,7 @@ def _connect_hardened(
     expected_generation: str,
     expected_lane: str = "open",
     deadline: float | None = None,
+    fast_local: bool = False,
 ) -> tuple[sqlite3.Connection | None, bool, str | None]:
     if deadline is not None and time.monotonic() >= deadline:
         return None, False, f"{mach}: request time budget exceeded"
@@ -2472,38 +2540,39 @@ def _connect_hardened(
         ):
             conn.close()
             return None, False, f"{mach}: internal meta lane/machine/generation mismatch"
-        bad_conv = conn.execute(
-            "SELECT 1 FROM conversations WHERE "
-            "typeof(delegated) != 'integer' OR delegated NOT IN (0, 1) "
-            "OR typeof(user_turns) != 'integer' "
-            "OR typeof(assistant_turns) != 'integer' "
-            "OR typeof(reasoning_turns) != 'integer' "
-            "OR typeof(reasoning_chars) != 'integer' "
-            "OR typeof(tool_calls) != 'integer' "
-            "OR typeof(tool_errors) != 'integer' "
-            "OR (input_tokens IS NOT NULL AND typeof(input_tokens) != 'integer') "
-            "OR (output_tokens IS NOT NULL AND typeof(output_tokens) != 'integer') "
-            "OR (reasoning_tokens IS NOT NULL AND typeof(reasoning_tokens) != 'integer') "
-            "OR (cache_read_tokens IS NOT NULL AND typeof(cache_read_tokens) != 'integer') "
-            "LIMIT 1"
-        ).fetchone()
-        bad_ev = conn.execute(
-            "SELECT 1 FROM events WHERE "
-            "typeof(turn_index) != 'integer' "
-            "OR typeof(model_observed) != 'integer' OR model_observed NOT IN (0, 1) "
-            "OR typeof(char_len) != 'integer' "
-            "OR (exit_code IS NOT NULL AND typeof(exit_code) != 'integer') "
-            "OR (is_error IS NOT NULL AND "
-            "(typeof(is_error) != 'integer' OR is_error NOT IN (0, 1))) "
-            "OR (input_tokens IS NOT NULL AND typeof(input_tokens) != 'integer') "
-            "OR (output_tokens IS NOT NULL AND typeof(output_tokens) != 'integer') "
-            "OR (reasoning_tokens IS NOT NULL AND typeof(reasoning_tokens) != 'integer') "
-            "OR (cache_read_tokens IS NOT NULL AND typeof(cache_read_tokens) != 'integer') "
-            "LIMIT 1"
-        ).fetchone()
-        if bad_conv is not None or bad_ev is not None:
-            conn.close()
-            return None, False, f"{mach}: corrupt integer column value"
+        if not fast_local:
+            bad_conv = conn.execute(
+                "SELECT 1 FROM conversations WHERE "
+                "typeof(delegated) != 'integer' OR delegated NOT IN (0, 1) "
+                "OR typeof(user_turns) != 'integer' "
+                "OR typeof(assistant_turns) != 'integer' "
+                "OR typeof(reasoning_turns) != 'integer' "
+                "OR typeof(reasoning_chars) != 'integer' "
+                "OR typeof(tool_calls) != 'integer' "
+                "OR typeof(tool_errors) != 'integer' "
+                "OR (input_tokens IS NOT NULL AND typeof(input_tokens) != 'integer') "
+                "OR (output_tokens IS NOT NULL AND typeof(output_tokens) != 'integer') "
+                "OR (reasoning_tokens IS NOT NULL AND typeof(reasoning_tokens) != 'integer') "
+                "OR (cache_read_tokens IS NOT NULL AND typeof(cache_read_tokens) != 'integer') "
+                "LIMIT 1"
+            ).fetchone()
+            bad_ev = conn.execute(
+                "SELECT 1 FROM events WHERE "
+                "typeof(turn_index) != 'integer' "
+                "OR typeof(model_observed) != 'integer' OR model_observed NOT IN (0, 1) "
+                "OR typeof(char_len) != 'integer' "
+                "OR (exit_code IS NOT NULL AND typeof(exit_code) != 'integer') "
+                "OR (is_error IS NOT NULL AND "
+                "(typeof(is_error) != 'integer' OR is_error NOT IN (0, 1))) "
+                "OR (input_tokens IS NOT NULL AND typeof(input_tokens) != 'integer') "
+                "OR (output_tokens IS NOT NULL AND typeof(output_tokens) != 'integer') "
+                "OR (reasoning_tokens IS NOT NULL AND typeof(reasoning_tokens) != 'integer') "
+                "OR (cache_read_tokens IS NOT NULL AND typeof(cache_read_tokens) != 'integer') "
+                "LIMIT 1"
+            ).fetchone()
+            if bad_conv is not None or bad_ev is not None:
+                conn.close()
+                return None, False, f"{mach}: corrupt integer column value"
         has_fts = "events_fts" in tables and FTS5_AVAILABLE
         conn.row_factory = sqlite3.Row
         return conn, has_fts, None
@@ -2519,6 +2588,7 @@ def _iter_machine_dbs(
     expected_lane: str = "open",
     machine_dirs: dict[str, Path] | None = None,
     deadline: float | None = None,
+    fast_local: bool = False,
 ) -> tuple[list[tuple[str, sqlite3.Connection, bool]], list[str]]:
     if not root.is_dir():
         return [], []
@@ -2541,7 +2611,12 @@ def _iter_machine_dbs(
                 skipped.append(f"{mach}: committed generation directory missing")
                 continue
             conn, has_fts, reason = _open_validated_machine_db(
-                root, entry, expected_lane=expected_lane, machine_name=mach, deadline=deadline
+                root,
+                entry,
+                expected_lane=expected_lane,
+                machine_name=mach,
+                deadline=deadline,
+                fast_local=fast_local,
             )
             if reason:
                 skipped.append(reason)
@@ -2570,7 +2645,7 @@ def _iter_machine_dbs(
             skipped.append(f"{entry.name}: request time budget exceeded")
             continue
         conn, has_fts, reason = _open_validated_machine_db(
-            root, entry, expected_lane=expected_lane, deadline=deadline
+            root, entry, expected_lane=expected_lane, deadline=deadline, fast_local=fast_local
         )
         if reason:
             skipped.append(reason)
@@ -2643,6 +2718,17 @@ def _strict_sql_int(value: Any, *, allow_none: bool = False) -> int | None:
     raise ValueError(f"corrupt integer column value: {value!r}")
 
 
+# Only let a text signature decide when explicit success/failure data is absent.
+# Keep in step with the result counter above, including older full-detail mirrors.
+_FAILED_TOOL_RESULT = (
+    "e.event_role = 'tool_result' "
+    "AND (e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
+    "OR (e.err_sig IS NOT NULL AND e.err_sig != '' AND e.is_error IS NULL "
+    "AND e.exit_code IS NULL AND COALESCE(e.tool_status, '') != 'succeeded') "
+    "OR e.tool_status IN ('failed', 'cancelled', 'timeout'))"
+)
+
+
 _VerifiedMachines = tuple[list[tuple[str, sqlite3.Connection, bool]], list[str]]
 
 
@@ -2672,6 +2758,193 @@ def query_event_probes(
             conn.close()
 
 
+_FAST_COUNT_CAP = 2000
+_ECHO_ROLES = frozenset({"user", "assistant", "peer_agent"})
+_ECHO_WINDOW_S = 300.0
+
+
+def _parse_utc_epoch(ts_utc: Any) -> float | None:
+    if not isinstance(ts_utc, str) or not ts_utc:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts_utc.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.timestamp() if dt.tzinfo is not None else None
+
+
+_EchoBuckets = dict[tuple[str, str, str, bytes], list[tuple[float, set[str], dict[str, Any]]]]
+
+
+def _collapse_echo_hits(
+    hits: list[dict[str, Any]], *, echo_window_s: float = _ECHO_WINDOW_S,
+    buckets: _EchoBuckets | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Group only distinct harnesses close to the original, in one project and machine."""
+    if buckets is None:
+        buckets = {}
+    out = []
+    for hit in hits:
+        digest = hit.pop("_echo_key", None)
+        short = hit.pop("_short_echo", False)
+        stamp = _parse_utc_epoch(hit.get("ts_utc")) if digest else None
+        harness = hit.get("harness")
+        if (stamp is None or hit["event_role"] not in _ECHO_ROLES
+                or not harness or harness == "unknown"):
+            out.append(hit)
+            continue
+        key = (hit["machine"], hit["project"], hit["event_role"], digest)
+        groups = buckets.setdefault(key, [])
+        window = min(60.0, echo_window_s) if short else echo_window_s
+        for anchor, seen, representative in groups:
+            if harness not in seen and abs(stamp - anchor) <= window:
+                seen.add(harness)
+                representative["echo_count"] = len(seen)
+                representative["echo_harnesses"] = sorted(seen)
+                break
+        else:
+            groups.append((stamp, {harness}, hit))
+            out.append(hit)
+    return out, len(hits) - len(out)
+
+
+_EVENT_ORDER = "ORDER BY e.ts_utc DESC, e.conv_id ASC, e.turn_index DESC, e.rowid ASC"
+_NULLABLE_EVENT_TEXT = (
+    "ts_utc", "local_ts", "local_day", "model", "invocation_kind", "tool_name", "mcp_server",
+    "skill_name", "plugin_name", "subagent_target", "tool_call_id", "command", "target_path",
+    "tool_status", "err_sig",
+)
+_REQUIRED_EVENT_TEXT = ("conv_id", "rel_path", "event_role", "author_kind", "message_kind", "text")
+_REQUIRED_CONV_TEXT = ("machine", "title", "project", "harness", "workspace")
+
+
+def _event_hit(r: sqlite3.Row, mach: str, max_chars: int, dedupe: bool) -> dict[str, Any]:
+    """Validate before clipping, grouping, or merging this machine with other results."""
+    for key in (*_REQUIRED_EVENT_TEXT, *_REQUIRED_CONV_TEXT):
+        if not isinstance(r[key], str):
+            raise ValueError(f"corrupt text column: {key}")
+    for key in _NULLABLE_EVENT_TEXT:
+        if r[key] is not None and not isinstance(r[key], str):
+            raise ValueError(f"corrupt optional text column: {key}")
+    for key in ("delegated", "model_observed", "is_error"):
+        if key == "is_error" and r[key] is None:
+            continue
+        if _strict_sql_int(r[key]) not in (0, 1):
+            raise ValueError(f"corrupt boolean column: {key}")
+    text = r["text"]
+    entry: dict[str, Any] = {
+        "machine": r["machine"] or mach,
+        "path": f"{r['machine'] or mach}/{r['rel_path']}",
+        "conv_id": r["conv_id"],
+        "title": r["title"],
+        "project": r["project"],
+        "harness": r["harness"],
+        "delegated": bool(r["delegated"]),
+        "turn_index": _strict_sql_int(r["turn_index"]),
+        "ts_utc": r["ts_utc"],
+        "local_ts": r["local_ts"],
+        "local_day": r["local_day"],
+        "event_role": r["event_role"],
+        "model": r["model"],
+        "model_observed": bool(r["model_observed"]),
+        "char_len": _strict_sql_int(r["char_len"]),
+        "text": text[:max_chars],
+        "text_truncated": len(text) > max_chars,
+    }
+    for key in _NULLABLE_EVENT_TEXT:
+        if key not in entry and r[key] is not None:
+            entry[key] = r[key]
+    for key in _STRICT_INT_EVENT_KEYS:
+        if r[key] is not None:
+            entry[key] = _strict_sql_int(r[key])
+    if r["is_error"] is not None:
+        entry["is_error"] = bool(r["is_error"])
+    if dedupe and r["event_role"] in _ECHO_ROLES:
+        normalized = " ".join(text.split()).lower()
+        if normalized:
+            entry["_echo_key"] = hashlib.sha256(normalized.encode("utf-8")).digest()
+            entry["_short_echo"] = len(normalized) < 24 or normalized.count(" ") < 3
+    return entry
+
+
+def _recent_fts_ids(
+    conn: sqlite3.Connection, role: str, selection: str, params: list[Any], size: int,
+) -> list[sqlite3.Row]:
+    """Only trust a complete page from the bounded, ordered role-index prefix."""
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_events_role_ts'"
+    ).fetchone():
+        return []
+    # Unary + keeps SQLite from restarting MATCH for each candidate rowid.
+    # Intersect the FTS posting list with a bounded set of recent role-index
+    # entries before fetching events. The full filters and order still apply.
+    return conn.execute(
+        f"SELECT e.rowid {selection} AND +fts.rowid IN ("
+        f"SELECT e.rowid FROM events e INDEXED BY idx_events_role_ts "
+        f"WHERE e.event_role = ? {_EVENT_ORDER} LIMIT ?) {_EVENT_ORDER} LIMIT ?",
+        [*params, role, 2048, size],
+    ).fetchall()
+
+
+def _machine_hits(
+    conn: sqlite3.Connection, mach: str, from_clause: str, where: str, params: list[Any],
+    *, target: int, fast_local: bool, fts_role: str | None, dedupe: bool, max_chars: int,
+) -> tuple[list[dict[str, Any]], int, bool, int]:
+    """Refill in SQL order until this machine has a page plus a distinct lookahead."""
+    selection = f"{from_clause}WHERE {where}"
+    size = min(500, max(50, target * 2) if dedupe else target)
+    ordered: list[sqlite3.Row] | None = None
+    if fast_local:
+        # Keep the narrow IDs from the capped count. OFFSET 0 prevents SQLite
+        # flattening the subquery and sorting every match before the cap.
+        sample = conn.execute(
+            f"SELECT e.rowid FROM (SELECT e.rowid AS rowid, e.ts_utc, e.conv_id, "
+            f"e.turn_index {selection} LIMIT ? OFFSET 0) AS e {_EVENT_ORDER}",
+            [*params, _FAST_COUNT_CAP + 1],
+        ).fetchall()
+        count = len(sample)
+        if count <= _FAST_COUNT_CAP:
+            ordered = sample
+    else:
+        count = conn.execute(f"SELECT COUNT(*) {selection}", params).fetchone()[0]
+    exact = not fast_local or count <= _FAST_COUNT_CAP
+    hits: list[dict[str, Any]] = []
+    buckets: _EchoBuckets = {}
+    consumed = collapsed = 0
+    while len(hits) < target and (not exact or consumed < count):
+        if ordered is not None:
+            ids = ordered[consumed:consumed + size]
+        else:
+            ids = []
+            if not exact and not consumed and fts_role and size <= 200:
+                ids = _recent_fts_ids(conn, fts_role, selection, params, size)
+            if len(ids) < size:
+                ids = conn.execute(
+                    f"SELECT e.rowid {selection} {_EVENT_ORDER} LIMIT ? OFFSET ?",
+                    [*params, size, consumed],
+                ).fetchall()
+        if not ids:
+            break
+        # Late materialization keeps event text out of the ORDER BY temp B-tree.
+        rowids = [r[0] for r in ids]
+        rows = {r["_id"]: r for r in conn.execute(
+            f"SELECT e.rowid AS _id, e.*, c.title, c.harness, c.project, c.workspace, "
+            f"c.machine, c.delegated FROM events e JOIN conversations c ON c.conv_id = e.conv_id "
+            f"WHERE e.rowid IN ({','.join('?' * len(rowids))})", rowids,
+        )}
+        if len(rows) != len(rowids):
+            raise ValueError("inconsistent telemetry event identities")
+        batch = [_event_hit(rows[rid], mach, max_chars, dedupe) for rid in rowids]
+        if dedupe:
+            batch, removed = _collapse_echo_hits(batch, buckets=buckets)
+            collapsed += removed
+        hits.extend(batch)
+        consumed += len(ids)
+        if len(ids) < size:
+            break
+    return hits, count if exact else _FAST_COUNT_CAP, exact, collapsed
+
+
 def query_telemetry_events(
     root: Path,
     *,
@@ -2691,6 +2964,7 @@ def query_telemetry_events(
     machine: str | None = None,
     conv_id: str | None = None,
     is_error: bool | None = None,
+    errors_only: bool = False,
     include_delegated: bool = False,
     limit: int = 20,
     offset: int = 0,
@@ -2700,8 +2974,16 @@ def query_telemetry_events(
     machine_dirs: dict[str, Path] | None = None,
     deadline: float | None = None,
     _verified: _VerifiedMachines | None = None,
+    fast_local: bool = False,
+    dedupe: bool = False,
 ) -> dict[str, Any]:
-    """Query event-level telemetry across all verified machine databases under ``root``."""
+    """Query event-level telemetry across all verified machine databases under ``root``.
+
+    ``fast_local=True`` is reserved for local CLI reads (never untrusted MCP/server
+    callers): it keeps all O(1) symlink/header/manifest/schema/meta checks and per-row
+    integer checks while skipping the O(bytes) DB SHA-256 and O(rows) ``typeof`` scans,
+    and caps ``COUNT(*)`` at :data:`_FAST_COUNT_CAP` when more rows exist.
+    """
     d_from = validate_day_arg(date_from, "date_from")
     d_to = validate_day_arg(date_to, "date_to")
     if d_from and d_to and d_from > d_to:
@@ -2715,7 +2997,12 @@ def query_telemetry_events(
 
     if _verified is None:
         opened, skipped = _iter_machine_dbs(
-            root, machine, expected_lane=expected_lane, machine_dirs=machine_dirs, deadline=deadline
+            root,
+            machine,
+            expected_lane=expected_lane,
+            machine_dirs=machine_dirs,
+            deadline=deadline,
+            fast_local=fast_local,
         )
     else:
         opened, initial_skips = _verified
@@ -2723,7 +3010,9 @@ def query_telemetry_events(
     all_hits: list[dict[str, Any]] = []
     queried_machines: list[str] = []
     total_matching = 0
-    fetch_cap = min(max(limit + offset, 50), 2500)
+    total_exact = True
+    duplicates_collapsed = 0
+    target = offset + limit + 1
 
     try:
         for mach, conn, has_fts in opened:
@@ -2732,18 +3021,23 @@ def query_telemetry_events(
                 continue
             where: list[str] = ["1=1"]
             params: list[Any] = []
-            join_fts = ""
-            if fts_expr:
-                if has_fts:
-                    join_fts = "JOIN events_fts fts ON fts.rowid = e.rowid "
-                    where.append("events_fts MATCH ?")
-                    params.append(fts_expr)
-                else:
+            if fts_expr and has_fts:
+                from_clause = (
+                    "FROM events_fts fts CROSS JOIN events e ON e.rowid = fts.rowid "
+                    "JOIN conversations c ON c.conv_id = e.conv_id "
+                )
+                where.append("events_fts MATCH ?")
+                params.append(fts_expr)
+            else:
+                from_clause = (
+                    "FROM events e JOIN conversations c ON c.conv_id = e.conv_id "
+                )
+                if fts_expr:
                     for term in raw_terms:
                         where.append("INSTR(LOWER(e.text), ?) > 0")
                         params.append(term)
             if not include_delegated:
-                where.append("c.delegated = 0")
+                where.append("c.delegated IS NOT 1" if fast_local else "c.delegated = 0")
             if d_from:
                 where.append("e.local_day IS NOT NULL AND e.local_day >= ?")
                 params.append(d_from)
@@ -2786,96 +3080,34 @@ def query_telemetry_events(
             if is_error is not None:
                 where.append("e.is_error = ?")
                 params.append(1 if is_error else 0)
+            if errors_only:
+                where.append(_FAILED_TOOL_RESULT)
 
             where_sql = " AND ".join(where)
             try:
-                cnt_row = conn.execute(
-                    f"SELECT COUNT(*) FROM events e JOIN conversations c ON c.conv_id = e.conv_id "
-                    f"{join_fts}WHERE {where_sql}",
-                    params,
-                ).fetchone()
-                m_count = _strict_sql_int(cnt_row[0] if cnt_row else 0)
-                assert m_count is not None
-                rows = conn.execute(
-                    f"SELECT e.*, c.title, c.harness, c.project, c.workspace, "
-                    f"c.machine, c.delegated "
-                    f"FROM events e JOIN conversations c ON c.conv_id = e.conv_id "
-                    f"{join_fts}WHERE {where_sql} "
-                    f"ORDER BY COALESCE(e.ts_utc, '') DESC, e.conv_id ASC, e.turn_index DESC "
-                    f"LIMIT ?",
-                    [*params, fetch_cap],
-                ).fetchall()
-                m_hits: list[dict[str, Any]] = []
-                for r in rows:
-                    turn_idx = _strict_sql_int(r["turn_index"])
-                    ch_len = _strict_sql_int(r["char_len"])
-                    deleg_int = _strict_sql_int(r["delegated"])
-                    mobs_int = _strict_sql_int(r["model_observed"])
-                    is_err_int = _strict_sql_int(r["is_error"], allow_none=True)
-                    assert turn_idx is not None and ch_len is not None
-                    full_text = str(r["text"] or "")
-                    clipped = full_text[:max_chars_per_event]
-                    entry: dict[str, Any] = {
-                        "machine": str(r["machine"] or mach),
-                        "path": f"{r['machine'] or mach}/{r['rel_path']}",
-                        "conv_id": str(r["conv_id"]),
-                        "title": str(r["title"]),
-                        "project": str(r["project"]),
-                        "harness": str(r["harness"]),
-                        "delegated": bool(deleg_int),
-                        "turn_index": turn_idx,
-                        "ts_utc": r["ts_utc"],
-                        "local_ts": r["local_ts"],
-                        "local_day": r["local_day"],
-                        "event_role": str(r["event_role"]),
-                        "model": r["model"],
-                        "model_observed": bool(mobs_int),
-                        "char_len": ch_len,
-                        "text": clipped,
-                        "text_truncated": len(full_text) > len(clipped),
-                    }
-                    for opt_key in (
-                        "invocation_kind",
-                        "tool_name",
-                        "mcp_server",
-                        "skill_name",
-                        "plugin_name",
-                        "subagent_target",
-                        "tool_call_id",
-                        "command",
-                        "target_path",
-                        "exit_code",
-                        "tool_status",
-                        "err_sig",
-                        "input_tokens",
-                        "output_tokens",
-                        "reasoning_tokens",
-                        "cache_read_tokens",
-                    ):
-                        val = r[opt_key]
-                        if val is not None:
-                            if opt_key in _STRICT_INT_EVENT_KEYS:
-                                entry[opt_key] = _strict_sql_int(val)
-                            else:
-                                entry[opt_key] = str(val)
-                    if is_err_int is not None:
-                        entry["is_error"] = bool(is_err_int)
-                    m_hits.append(entry)
+                m_hits, m_count, m_exact, collapsed = _machine_hits(
+                    conn, mach, from_clause, where_sql, params, target=target,
+                    fast_local=fast_local, fts_role=event_role if fts_expr and has_fts else None,
+                    dedupe=dedupe, max_chars=max_chars_per_event,
+                )
             except (sqlite3.Error, ValueError, TypeError, OverflowError):
                 skipped.append(f"{mach}: query execution or row validation failed")
                 continue
 
             queried_machines.append(mach)
             total_matching += m_count
+            if not m_exact:
+                total_exact = False
+            duplicates_collapsed += collapsed
             all_hits.extend(m_hits)
     finally:
         if _verified is None:
             for _m, conn, _f in opened:
                 conn.close()
 
-    # Exact parity with SQLite ``ORDER BY COALESCE(ts_utc, '') DESC, conv_id ASC, turn_index DESC``
-    all_hits.sort(key=lambda x: (x["machine"], x["conv_id"], -int(x["turn_index"])))
-    all_hits.sort(key=lambda x: x["ts_utc"] or "", reverse=True)
+    # Each machine has independent echo groups. SQLite puts even empty TEXT before NULL.
+    all_hits.sort(key=lambda x: (x["machine"], x["conv_id"], -x["turn_index"]))
+    all_hits.sort(key=lambda x: (x["ts_utc"] is not None, x["ts_utc"] or ""), reverse=True)
     window = all_hits[offset : offset + limit]
     response_truncated = False
     fitted: list[dict[str, Any]] = []
@@ -2888,22 +3120,45 @@ def query_telemetry_events(
         fitted.append(hit)
         running_bytes += item_bytes
 
-    return {
+    has_more = offset + len(fitted) < len(all_hits)
+    out: dict[str, Any] = {
         "events": fitted,
         "returned": len(fitted),
         "offset": offset,
         "total_matches": total_matching,
-        "has_more": (offset + len(fitted)) < total_matching,
+        "has_more": has_more,
         "response_truncated": response_truncated,
         "machines_queried": queried_machines,
         "partial": bool(skipped),
         "skipped_machines": skipped,
     }
+    if not total_exact:
+        out["total_matches_exact"] = False
+    if dedupe:
+        out["deduped"] = True
+        out["duplicates_collapsed"] = duplicates_collapsed
+    return out
 
 
 def _top_rows(counter: Counter[str], top_k: int, key_name: str) -> list[dict[str, Any]]:
     ordered = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
     return [{key_name: k, "count": v} for k, v in ordered]
+
+
+# Validate the selected summary rows inside the existing aggregate scan, including
+# the overflow fallback. No separate table walk is needed for local mirrors.
+_BAD_SUMMARY_ROW = " OR ".join((
+    "typeof(c.delegated) != 'integer' OR c.delegated NOT IN (0,1)",
+    "typeof(e.model_observed) != 'integer' OR e.model_observed NOT IN (0,1)",
+    "(e.is_error IS NOT NULL AND (typeof(e.is_error) != 'integer' OR e.is_error NOT IN (0,1)))",
+    "typeof(e.turn_index) != 'integer' OR typeof(e.char_len) != 'integer'",
+    *(f"typeof(e.{k}) NOT IN ('integer','null')" for k in sorted(_STRICT_INT_EVENT_KEYS)),
+    *(f"typeof(e.{k}) NOT IN ('text','null')" for k in _NULLABLE_EVENT_TEXT),
+    *(f"typeof(e.{k}) != 'text'" for k in _REQUIRED_EVENT_TEXT),
+    *(f"typeof(c.{k}) != 'text'" for k in _REQUIRED_CONV_TEXT),
+    *(f"typeof(c.{k}) NOT IN ('text','null')"
+      for k in ("first_ts_utc", "last_ts_utc", "first_day", "last_day")),
+))
 
 
 def summarize_telemetry_root(
@@ -2920,6 +3175,7 @@ def summarize_telemetry_root(
     expected_lane: str = "open",
     machine_dirs: dict[str, Path] | None = None,
     deadline: float | None = None,
+    fast_local: bool = False,
 ) -> dict[str, Any]:
     """Aggregate telemetry facet counts across all verified machine DBs (aggregate-before-top-K)."""
     d_from = validate_day_arg(date_from, "date_from")
@@ -2928,7 +3184,12 @@ def summarize_telemetry_root(
         raise UsageError("date_from must not be after date_to")
 
     opened, skipped = _iter_machine_dbs(
-        root, machine, expected_lane=expected_lane, machine_dirs=machine_dirs, deadline=deadline
+        root,
+        machine,
+        expected_lane=expected_lane,
+        machine_dirs=machine_dirs,
+        deadline=deadline,
+        fast_local=fast_local,
     )
     queried_machines: list[str] = []
     by_role: Counter[str] = Counter()
@@ -2958,7 +3219,7 @@ def summarize_telemetry_root(
             where: list[str] = ["1=1"]
             params: list[Any] = []
             if not include_delegated:
-                where.append("c.delegated = 0")
+                where.append("c.delegated IS NOT 1" if fast_local else "c.delegated = 0")
             if d_from:
                 where.append("e.local_day IS NOT NULL AND e.local_day >= ?")
                 params.append(d_from)
@@ -3008,7 +3269,7 @@ def summarize_telemetry_root(
                         f"COALESCE(SUM(COALESCE(e.output_tokens, 0)), 0), "
                         f"COALESCE(SUM(COALESCE(e.reasoning_tokens, 0)), 0), "
                         f"COALESCE(SUM(COALESCE(e.cache_read_tokens, 0)), 0), "
-                        f"SUM(CASE WHEN "
+                        f"SUM(CASE WHEN {_BAD_SUMMARY_ROW} OR "
                         f"(e.input_tokens IS NOT NULL AND "
                         f"(e.input_tokens < 0 OR e.input_tokens > ?)) OR "
                         f"(e.output_tokens IS NOT NULL AND "
@@ -3025,9 +3286,8 @@ def summarize_telemetry_root(
                     m_conv_count = _strict_sql_int(agg[1]) or 0
                     m_rchars = _strict_sql_int(agg[2]) or 0
                     m_tok_events = _strict_sql_int(agg[3], allow_none=True) or 0
-                    bad_tok_cnt = _strict_sql_int(agg[8], allow_none=True) or 0
-                    if bad_tok_cnt > 0:
-                        raise ValueError("token column out of range")
+                    if _strict_sql_int(agg[8], allow_none=True):
+                        raise ValueError("corrupt summary row")
                     for idx_tok, tkey in enumerate(
                         ("input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens"),
                         start=4,
@@ -3041,10 +3301,13 @@ def summarize_telemetry_root(
                     base_agg = conn.execute(
                         f"SELECT COUNT(*), COUNT(DISTINCT e.conv_id), "
                         f"COALESCE(SUM(CASE WHEN e.event_role = 'reasoning' "
-                        f"THEN e.char_len ELSE 0 END), 0) "
+                        f"THEN e.char_len ELSE 0 END), 0), "
+                        f"MAX(CASE WHEN {_BAD_SUMMARY_ROW} THEN 1 ELSE 0 END) "
                         f"{from_where}",
                         params,
                     ).fetchone()
+                    if _strict_sql_int(base_agg[3], allow_none=True):
+                        raise ValueError("corrupt summary row") from None
                     m_events = _strict_sql_int(base_agg[0]) or 0
                     m_conv_count = _strict_sql_int(base_agg[1]) or 0
                     m_rchars = _strict_sql_int(base_agg[2]) or 0
@@ -3148,10 +3411,7 @@ def summarize_telemetry_root(
                     m_tools[label] += int(cnt)
                 for srv_val, tool_val, cnt in conn.execute(
                     f"SELECT e.mcp_server, e.tool_name, COUNT(*) {from_where} "
-                    f"AND e.event_role = 'tool_result' "
-                    f"AND (e.is_error = 1 OR (e.exit_code IS NOT NULL AND e.exit_code != 0) "
-                    f"OR (e.err_sig IS NOT NULL AND e.err_sig != '') "
-                    f"OR e.tool_status IN ('failed', 'cancelled', 'timeout')) "
+                    f"AND {_FAILED_TOOL_RESULT} "
                     f"GROUP BY e.mcp_server, e.tool_name",
                     params,
                 ):

@@ -517,6 +517,12 @@ def freeze_path(
             "bytes": total_bytes,
             "lines": sum(e["line_count"] for e in entries),
             "partial_tail_bytes": sum(e["partial_tail_bytes"] for e in entries),
+            # A clipped first line and a truly empty file freeze to identical bytes.
+            # Keep their distinction on this read, without putting paths in the watermark.
+            "clipped_first_rows": [
+                hashlib.sha256(e["rel"].encode()).hexdigest() for e in entries
+                if not e["byte_length"] and e["partial_tail_bytes"]
+            ],
             "max_mtime_ns": max((e["mtime_ns"] for e in entries), default=0),
             "source_kind": kind,
             "skipped": [],  # kept for readers of v1 watermarks: nothing is ever skipped

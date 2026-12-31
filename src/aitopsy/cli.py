@@ -76,8 +76,13 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
     "probe": ("Discover chat stores, hardware, and reachable model endpoints.", ()),
     "doctor": ("Diagnose environment, WAL safety, permissions, and sink health.", ()),
     "import-export": (
-        "Stage and register an official web-app export archive.",
-        (_opt("path"),),
+        "Stage one official web-app export or scan profile drop folders.",
+        (
+            _opt("path", nargs="?", help="export archive or JSON file (unless --scan-drops)"),
+            _opt("--scan-drops", action="store_true",
+                 help="stage completed official exports from Downloads and Desktop across "
+                      "discovered profiles (cannot be combined with path or --provider)"),
+        ),
     ),
     "plan-run": (
         "Copy chat sources into local snapshots and estimate work. Without --root, "
@@ -678,6 +683,8 @@ PLANNED_COMMANDS: dict[str, tuple[str, tuple[ArgSpec, ...]]] = {
                  help="only show tool error events"),
             _opt("--include-delegated", dest="include_delegated", action="store_true",
                  help="include sub-agent/delegated transcripts (default: excluded)"),
+            _opt("--no-dedupe", dest="no_dedupe", action="store_true",
+                 help="disable collapsing of same-day/near-simultaneous duplicate prose echoes"),
             _opt("--limit", type=int, default=15,
                  help="maximum results to return (1-50; default: 15)"),
             _opt("--offset", type=int, default=0,
@@ -836,7 +843,7 @@ def _register_placeholders(subparsers: Any, skip: set[str]) -> None:
         parser.set_defaults(handler=_placeholder(name))
 
 
-def _register_external(subparsers: Any) -> None:
+def _register_external(subparsers: Any, only: str | None = None) -> None:
     try:
         module = importlib.import_module("aitopsy.commands")
     except ModuleNotFoundError as exc:
@@ -845,7 +852,7 @@ def _register_external(subparsers: Any) -> None:
         raise
     register = getattr(module, "register_commands", None)
     if callable(register):
-        register(subparsers)
+        register(subparsers, only=only)
 
 
 _COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -921,7 +928,8 @@ def _format_grouped_epilog() -> str:
     return "\n".join(lines)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, only: str | None = None) -> argparse.ArgumentParser:
+    """Build the full public parser or a single already identified command."""
     root = _Parser(
         prog="aitopsy",
         description=(
@@ -935,8 +943,9 @@ def build_parser() -> argparse.ArgumentParser:
     root.add_argument("--config", default=None, help="path to config.toml")
     root.add_argument("--state-dir", default=None, help="state directory override")
     subparsers = root.add_subparsers(dest="command", metavar="<command>", parser_class=_Parser)
-    _register_external(subparsers)
-    _register_placeholders(subparsers, skip=set(subparsers.choices))
+    _register_external(subparsers, only)
+    if only is None or only not in subparsers.choices:
+        _register_placeholders(subparsers, skip=set(subparsers.choices))
     for parser in subparsers.choices.values():
         _add_common(parser)
     return root
@@ -990,6 +999,13 @@ def _render_status(result: dict[str, Any], out: TextIO) -> None:
     lanes = ", ".join(sync.get("lanes") or ()) or "none"
     out.write(f"Sync:     backend={sync.get('backend', 'none')} | lanes={lanes}\n")
 
+    schedule = result.get("schedule") or {}
+    active = {True: "active", False: "inactive", None: "unknown"}[schedule.get("host_active")]
+    units = ", ".join(_safe_term_text(u) for u in schedule.get("host_units", ()))
+    spec = "installed" if schedule.get("installed") else "absent"
+    unit_note = f" ({units})" if units else ""
+    out.write(f"Schedule: local spec={spec} | host={active}{unit_note}\n")
+
     skills = result.get("agent_skill_installed") or []
     skill_line = ", ".join(skills) if skills else "not installed (`aitopsy skill install`)"
     out.write(f"Skill:    {skill_line}\n")
@@ -1010,6 +1026,10 @@ def _render_status(result: dict[str, Any], out: TextIO) -> None:
                 f"{detail_val!s:<5}  "
                 f"{_fmt_bytes(int(row.get('db_bytes') or 0))}\n"
             )
+            for name, stats in sorted(row.get("harnesses", {}).items()):
+                latest = stats["latest_activity"] or "unknown"
+                out.write(f"           {name:<20} {stats['conversations']:>6,} chats  "
+                          f"newest={latest}\n")
 
     if result.get("harnesses_scanned"):
         detected = result.get("harnesses_detected") or []
@@ -1083,11 +1103,14 @@ def _render_init(result: dict[str, Any], out: TextIO) -> None:
 def _render_find(result: dict[str, Any], out: TextIO) -> None:
     mode = result.get("mode")
     lane = result.get("lane", "open")
+    warnings = result.get("warnings") or ()
     if mode == "days":
         days = result.get("days") or []
         out.write(f"[{lane}] {len(days)} of {result.get('total', len(days))} day(s):\n")
         for row in days:
             out.write(f"  {row.get('day')}  {row.get('machine'):<18}  {row.get('path')}\n")
+        for warn in warnings:
+            out.write(f"  ! {_safe_term_text(warn, max_len=1024)}\n")
         return
     if mode == "summary":
         convs = int(result.get("conversations_matched") or 0)
@@ -1109,6 +1132,8 @@ def _render_find(result: dict[str, Any], out: TextIO) -> None:
                 out.write(f"  {label:<10} {', '.join(items)}\n")
         for sk in result.get("skipped_machines") or ():
             out.write(f"  ! skipped: {sk}\n")
+        for warn in warnings:
+            out.write(f"  ! {_safe_term_text(warn, max_len=1024)}\n")
         return
     if mode == "files":
         matches = result.get("matches") or []
@@ -1125,10 +1150,16 @@ def _render_find(result: dict[str, Any], out: TextIO) -> None:
                 line_no = sn.get("line", "?")
                 text = _safe_term_text(sn.get("text"), max_len=160)
                 out.write(f"    L{line_no}: {text}\n")
+        for warn in warnings:
+            out.write(f"  ! {_safe_term_text(warn, max_len=1024)}\n")
         return
     events = result.get("events") or []
+    plus = "+" if result.get("total_matches_exact") is False else ""
+    collapsed = int(result.get("duplicates_collapsed") or 0)
+    dedupe_note = f" ({collapsed} duplicate echo(es) collapsed)" if collapsed > 0 else ""
     out.write(
-        f"[{lane}] {len(events)} of {int(result.get('total_matches') or 0):,} matching event(s):\n"
+        f"[{lane}] {len(events)} of {int(result.get('total_matches') or 0):,}{plus} "
+        f"matching event(s){dedupe_note}:\n"
     )
     for ev in events:
         day = _safe_term_text(ev.get("local_day") or "?", max_len=16)
@@ -1137,12 +1168,33 @@ def _render_find(result: dict[str, Any], out: TextIO) -> None:
         proj = _safe_term_text(ev.get("project") or "?", max_len=64)
         path = _safe_term_text(ev.get("path") or "", max_len=140)
         snippet = _safe_term_text(ev.get("text"), max_len=160)
-        err_tag = " [ERR]" if ev.get("is_error") else ""
-        out.write(f"  {day}  [{harness} | {proj} | {role}{err_tag}]  {path}\n")
+        failed = ev.get("is_error")
+        if ev.get("event_role") == "tool_result":
+            from aitopsy.domain.evidence import is_non_success
+
+            failed = is_non_success(ev)
+        err_tag = " [ERR]" if failed else ""
+        if (not err_tag and ev.get("event_role") == "tool_result" and ev.get("err_sig")
+                and ev.get("is_error") is None and ev.get("exit_code") is None
+                and ev.get("tool_status") != "succeeded"):
+            err_tag = " [signature only]"
+        echo_n = int(ev.get("echo_count") or 1)
+        echo_tag = ""
+        if echo_n > 1:
+            extra = echo_n - 1
+            word = "duplicate" if extra == 1 else "duplicates"
+            eh = ev.get("echo_harnesses") or ()
+            h_note = ""
+            if len(eh) > 1:
+                h_note = f": {', '.join(_safe_term_text(h, max_len=24) for h in eh)}"
+            echo_tag = f" (+{extra} {word}{h_note})"
+        out.write(f"  {day}  [{harness} | {proj} | {role}{err_tag}]{echo_tag}  {path}\n")
         if snippet:
             out.write(f"    {snippet}\n")
     for sk in result.get("skipped_machines") or ():
         out.write(f"  ! skipped: {sk}\n")
+    for warn in warnings:
+        out.write(f"  ! {_safe_term_text(warn, max_len=1024)}\n")
 
 
 def _render_audit_mirror(result: dict[str, Any], out: TextIO) -> None:
@@ -1189,6 +1241,8 @@ def _render_audit_mirror(result: dict[str, Any], out: TextIO) -> None:
             out.write(f"  {day}  [{harn} | {reason}]  {rel}#turn-{turn}\n")
     for sk in result.get("skipped_machines") or ():
         out.write(f"  ! skipped: {_safe_term_text(sk, max_len=120)}\n")
+    for warn in result.get("warnings") or ():
+        out.write(f"  ! {_safe_term_text(warn, max_len=1024)}\n")
     html_path = result.get("html_report")
     if html_path:
         out.write(f"\nHTML report: {html_path}\n")
@@ -1296,7 +1350,9 @@ def run(
     as_json = "--json" in arg_list
     command: str | None = None
     try:
-        args = build_parser().parse_args(arg_list)
+        # Global flags, help and invalid commands keep the complete parser.
+        only = arg_list[0] if arg_list and arg_list[0] in PLANNED_COMMANDS else None
+        args = build_parser(only=only).parse_args(arg_list)
         as_json = bool(getattr(args, "json", as_json))
         command = args.command
         stdio = getattr(args, "stdio_handler", None)
@@ -1320,7 +1376,8 @@ def run(
                 f"config file not found: {args.config}", details={"path": args.config}
             )
         paths = resolve_paths(args.state_dir, args.config)
-        ctx = CommandContext(paths=paths, config=load_config(paths.config_file), json=as_json)
+        config = load_config(paths.config_file, activate_source_plugins=command != "find")
+        ctx = CommandContext(paths=paths, config=config, json=as_json)
         if stdio is not None:  # protocol mode: no envelope on stdout, own exit code
             return int(stdio(args, ctx, err=err))
         handler: Handler | None = getattr(args, "handler", None)

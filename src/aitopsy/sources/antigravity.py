@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -34,6 +34,7 @@ from aitopsy.domain.source import (
 from aitopsy.errors import MissingDependencyError
 from aitopsy.sources import antigravity_db as agdb
 from aitopsy.sources import antigravity_transcript as agtr
+from aitopsy.snapshot import take_snapshot as _freeze_snapshot
 from aitopsy.sources._base import BaseAdapter, make_record
 from aitopsy.sources._util import sha256_hex
 
@@ -134,6 +135,7 @@ class AntigravityAdapter(BaseAdapter):
         optional_extra="protobuf",
     )
     freeze_patterns: ClassVar[tuple[str, ...]] = BRAIN_PATTERNS
+    member_kinds: ClassVar[frozenset[str]] = frozenset({"brain_dir"})
 
     @staticmethod
     def _store_kind(path: Path) -> str:
@@ -185,6 +187,25 @@ class AntigravityAdapter(BaseAdapter):
                 (f"optional protobuf decoder unavailable; remediation: {REMEDIATION}",),
             )
         return SchemaMatch(self.adapter_id, "pb-wire-v1", fp, 0.6, True, ())
+
+    def supports_member_mode(self, candidate: StoreCandidate) -> bool:
+        return candidate.kind == "brain_dir" and not self._listing_overridden()
+
+    def member_group(self, rel: str) -> str | None:
+        return rel.split("/", 1)[0] if "/" in rel else "_root"
+
+    def freeze_members(self, spec: SnapshotSpec, rels: Iterable[str]) -> Snapshot:
+        wanted = set(rels)
+        dirs = {rel.rsplit("/", i)[0] for rel in wanted for i in range(1, rel.count("/") + 1)}
+        admit = self.member_filter(spec.source_path)
+
+        def subset(rel: str) -> bool:
+            return (rel in wanted or rel in dirs) and (admit is None or admit(rel))
+
+        return _freeze_snapshot(
+            spec, patterns=BRAIN_PATTERNS, path_filter=subset,
+            document_filter=lambda rel: rel.endswith(".md") and not agtr.is_skipped_brain_rel(rel),
+        )
 
     def take_snapshot(self, spec: SnapshotSpec) -> Snapshot:
         if spec.method in (SnapshotMethod.SQLITE_BACKUP, SnapshotMethod.IMMUTABLE_READ):
