@@ -32,6 +32,11 @@ and hardened SQLite integrity, installs immutably into `generations/<machine>/<g
 atomically swaps `pointers/<machine>.json`. Read-only `POST /mcp` serves only committed active
 pointers; `staging/` and uncommitted generations are invisible.
 
+If ChatGPT returns `UNAUTHORIZED` and explicitly asks you to reconnect Aitopsy, reconnect
+the app in ChatGPT's settings. Then retry a read-only call such as `summarize_telemetry`.
+A successful machine sync verifies the upload path only. Reconnecting the app does not
+require rotating machine tokens or changing lane permissions.
+
 For multi-machine write isolation, configure per-machine tokens in `config.toml`:
 
 ```toml
