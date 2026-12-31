@@ -507,3 +507,43 @@ def test_unchanged_peers_are_reused_by_another_process(tmp_path: Path) -> None:
     )
     inc = json.loads(done.stdout.strip().splitlines()[-1])
     assert inc["warm"] and inc["files_built"] == 1 and inc["files_reused"] >= 8
+
+
+@pytest.mark.skipif(sqlite3.threadsafety != 3, reason="serialized SQLite required")
+@pytest.mark.parametrize("failure", [None, "open", "hidden"])
+def test_two_lane_staging_is_joined_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    import threading
+
+    from aitopsy.telemetry_incremental import SeededTelemetryWriter
+
+    w = _world(tmp_path)
+    out, cache = tmp_path / "out", tmp_path / "cache"
+    cfg = _cfg(workers=2, private_sources=["codex"])
+    _run(w["home"], out, cache, cfg)
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    _claude(w["home"], w["ws"]["lib"], _sid(0), _talk(0, "Open edit"))
+    _codex(w["home"], w["ws"]["tools"], _sid(10), _talk(10, "Hidden edit"))
+
+    finalize = SeededTelemetryWriter.finalize
+    owners: dict[str, int] = {}
+
+    def record(writer: SeededTelemetryWriter, generation: str) -> Any:
+        owners[writer.lane] = threading.get_ident()
+        if writer.lane == failure:
+            raise OSError("staging failed")
+        return finalize(writer, generation)
+
+    monkeypatch.setattr(SeededTelemetryWriter, "finalize", record)
+    if failure:
+        with pytest.raises(OSError, match="staging failed"):
+            _run(w["home"], out, cache, cfg)
+        assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+    else:
+        result = _run(w["home"], out, cache, cfg)
+        assert _inc(result)["warm"]
+        _assert_same_as_full(w["home"], out, result, tmp_path, cfg)
+    assert owners["open"] == threading.get_ident()
+    assert owners["hidden"] != owners["open"]
+    assert not list(out.glob(".telemetry-stage-*"))

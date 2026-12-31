@@ -3569,7 +3569,7 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                 explain: bool, time_zone_arg: str | None, sig_ok: bool, fast_fp: str,
                 run_cache: _RunCache | None, rules_fp: str,
                 scan_ctx: _ScanContext | None = None) -> dict[str, Any]:
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
     from aitopsy import transcripts_parallel as tpar
     from aitopsy.telemetry_incremental import SeededTelemetryWriter
@@ -3636,15 +3636,18 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
                 shutil.rmtree(entry, ignore_errors=True)
         stage_dir = Path(tempfile.mkdtemp(prefix=stage_prefix, dir=out_dir))
         stage_md = {OPEN: stage_dir / "md" / OPEN, HIDDEN: stage_dir / "md" / HIDDEN}
+        parallel_stage = eff_workers > 1 and sqlite3.threadsafety == 3
         for lane, lane_root in ((OPEN, open_root), (HIDDEN, hidden_root)):
             stage_db = stage_dir / f"{lane}-{TELEMETRY_DB_NAME}"
+            threaded_finalize = parallel_stage and lane == HIDDEN
             writers[lane] = (
                 SeededTelemetryWriter(stage_db, seed_db=lane_root / TELEMETRY_DB_NAME,
                                       lane=lane, machine=machine, detail=detail,
-                                      zone_name=zone_name)
+                                      zone_name=zone_name, threaded_finalize=threaded_finalize)
                 if seeded[lane]
                 else StreamingTelemetryWriter(stage_db, lane=lane, machine=machine,
-                                              detail=detail, zone_name=zone_name)
+                                              detail=detail, zone_name=zone_name,
+                                              threaded_finalize=threaded_finalize)
             )
         sink = _BuildSink(stage_md, writers, explain=explain,
                           records=[] if run_cache is not None else None)
@@ -3838,14 +3841,23 @@ def _export_run(config: AitopsyConfig, out_dir: Path, roots: Sequence[Path] | No
         # published database it reuses rows from, and a failure leaves the mirror as is.
         staged_open: tuple[Path, str, int] | None = None
         staged_hidden: tuple[Path, str, int] | None = None
-        if not frozen and writers[OPEN].conversations_count > 0 and not open_current:
-            staged_open = writers[OPEN].finalize(gen_open)
+        stage_open = not frozen and writers[OPEN].conversations_count > 0 and not open_current
+        stage_hidden = writers[HIDDEN].conversations_count > 0 and not hidden_current
+        if parallel_stage and stage_open and stage_hidden:
+            # One owner per connection. The context joins hidden even if open fails.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                hidden_future = executor.submit(writers[HIDDEN].finalize, gen_hidden)
+                staged_open = writers[OPEN].finalize(gen_open)
+                staged_hidden = hidden_future.result()
         else:
-            writers[OPEN].abort()
-        if writers[HIDDEN].conversations_count > 0 and not hidden_current:
-            staged_hidden = writers[HIDDEN].finalize(gen_hidden)
-        else:
-            writers[HIDDEN].abort()
+            if stage_open:
+                staged_open = writers[OPEN].finalize(gen_open)
+            else:
+                writers[OPEN].abort()
+            if stage_hidden:
+                staged_hidden = writers[HIDDEN].finalize(gen_hidden)
+            else:
+                writers[HIDDEN].abort()
 
         # First remove every withdrawn, outdated, or unsafe file/DB from open/ BEFORE publishing.
         if frozen:

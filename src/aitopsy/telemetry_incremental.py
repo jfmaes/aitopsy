@@ -59,9 +59,10 @@ class SeededTelemetryWriter(StreamingTelemetryWriter):
         machine: str,
         detail: str,
         zone_name: str,
+        threaded_finalize: bool = False,
     ) -> None:
         super().__init__(stage_db_path, lane=lane, machine=machine, detail=detail,
-                         zone_name=zone_name, build_fts=True)
+                         zone_name=zone_name, build_fts=True, threaded_finalize=threaded_finalize)
         self.seed_db = seed_db
         self._kept: dict[str, int] = {}  # conv_id -> events it holds in the seed
         self._pinned: Path | None = None

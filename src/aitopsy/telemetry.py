@@ -1822,6 +1822,7 @@ class StreamingTelemetryWriter:
         detail: str,
         zone_name: str,
         build_fts: bool = True,
+        threaded_finalize: bool = False,
     ) -> None:
         self.stage_db_path = stage_db_path
         self.lane = lane
@@ -1829,6 +1830,7 @@ class StreamingTelemetryWriter:
         self.detail = detail
         self.zone_name = zone_name
         self.build_fts = build_fts
+        self._threaded_finalize = threaded_finalize
         self.item_digests: dict[str, str] = {}
         self.rel_by_id: dict[str, str] = {}
         self.conversations_count = 0
@@ -1842,7 +1844,12 @@ class StreamingTelemetryWriter:
         self.stage_db_path.parent.mkdir(parents=True, exist_ok=True)
         if self.stage_db_path.exists():
             self.stage_db_path.unlink()
-        conn = sqlite3.connect(str(self.stage_db_path), isolation_level=None)
+        # Only the hidden staging writer can transfer ownership after all writes.
+        # Its caller joins the finalizer before touching the writer again.
+        conn = sqlite3.connect(
+            str(self.stage_db_path), isolation_level=None,
+            check_same_thread=not self._threaded_finalize,
+        )
         try:
             conn.execute("PRAGMA journal_mode = DELETE")
             conn.execute("PRAGMA locking_mode = NORMAL")
